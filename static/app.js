@@ -109,7 +109,7 @@ const pageTabLabels = new Map([
   ["settings", "设置"],
 ]);
 const openedPageTabs = new Map();
-const detailTabLabels = { info: "项目信息", config: "项目配置", logs: "日志", errors: "ERR管理", terminal: "终端" };
+const detailTabLabels = { info: "项目信息", config: "项目配置", logs: "日志", errors: "告警管理", terminal: "终端" };
 const projectErrorAlerts = new Map();
 const projectDiagnosticLevels = new Map();
 let projectDiagnosticsView = null;
@@ -651,7 +651,7 @@ function renderProjectDiagnosticCounts() {
   const detailBadge = $("#projectDetailDiagnosticCount");
   if (detailBadge) {
     const project = projectList.find((item) => item.id === Number(detailBadge.dataset.projectId));
-    ReleaseLite.setCountBadge(detailBadge, project?.diagnostic_error_count || 0, "ERR管理", "错误");
+    ReleaseLite.setCountBadge(detailBadge, project?.diagnostic_error_count || 0, "告警管理", "错误");
   }
 }
 function updateProjectDiagnosticErrorCount(projectId, items) {
@@ -1574,7 +1574,7 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
     `<button class="detail-tab ${tab === "config" ? "active" : ""}" onclick="showDetailTab('config')">项目配置` +
     `</button>` +
     `<button class="detail-tab ${tab === "logs" ? "active" : ""}" onclick="showDetailTab('logs')">日志` +
-    `</button>${!isNew ? `<button class="detail-tab ${tab === "errors" ? "active" : ""}" onclick="showDetailTab('errors')">ERR管理<span id="projectDetailDiagnosticCount" class="diagnostic-count-badge" data-project-id="${p.id}" aria-hidden="true" hidden></span></button>` : ""}${
+    `</button>${!isNew ? `<button class="detail-tab ${tab === "errors" ? "active" : ""}" onclick="showDetailTab('errors')">告警管理<span id="projectDetailDiagnosticCount" class="diagnostic-count-badge" data-project-id="${p.id}" aria-hidden="true" hidden></span></button>` : ""}${
       !isNew && (x.running || updating)
         ? `<button class="detail-tab ${tab === "terminal" ? "active" : ""}" onclick="showDetailTab('terminal')">${updating ? "依赖更新终端" : "终端"}</button>`
         : ""
