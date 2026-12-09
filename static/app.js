@@ -32,27 +32,30 @@ function toast(message, type = "info") {
     setTimeout(() => item.remove(), 180);
   }, 3000);
 }
+async function copyText(value) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  const input = document.createElement("textarea");
+  const activeElement = document.activeElement;
+  input.value = value;
+  input.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+  input.setAttribute("readonly", "");
+  (activeElement?.closest("dialog[open]") || $("dialog[open]") || document.body).appendChild(input);
+  try {
+    input.select();
+    if (!document.execCommand("copy")) throw new Error("Copy failed");
+  } finally {
+    input.remove();
+    activeElement?.focus();
+  }
+}
 async function copyServerIp() {
   const ip = serverInfo.local_ip;
   if (!ip) return toast("暂未获取到 IP", "info");
   try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(ip);
-    } else {
-      const input = document.createElement("textarea");
-      const activeElement = document.activeElement;
-      input.value = ip;
-      input.style.cssText = "position:fixed;opacity:0;pointer-events:none";
-      input.setAttribute("readonly", "");
-      document.body.appendChild(input);
-      try {
-        input.select();
-        if (!document.execCommand("copy")) throw new Error("Copy failed");
-      } finally {
-        input.remove();
-        activeElement?.focus();
-      }
-    }
+    await copyText(ip);
     toast("IP 已复制", "success");
   } catch {
     toast("复制失败，请手动复制 IP", "error");
@@ -524,6 +527,7 @@ function toggleMoreMenu() {
   $(".more-menu-toggle")?.setAttribute("aria-expanded", String(!menu.hidden));
 }
 async function applyRoute() {
+  $("#projectDiagnosticDrawer")?.close();
   const route = location.hash.replace(/^#\/?/, "");
   const queryIndex = route.indexOf("?");
   const path = queryIndex < 0 ? route : route.slice(0, queryIndex);
@@ -595,12 +599,15 @@ function updateProjectErrorAlerts(projects, projectIds) {
 function renderProjectDiagnosticRows(view) {
   const level = projectDiagnosticLevels.get(view.id);
   const items = level ? view.items.filter((item) => item.level === level) : view.items;
-  view.body.innerHTML = items.length ? items.map((item) =>
-    `<tr><td>${projectDiagnosticBadge(item)}</td>` +
-    `<td class="text-break">${esc(item.message)}</td>` +
-    `<td class="text-break"><code>${esc(item.source || "—")}</code></td>` +
-    `<td class="text-nowrap">${esc(projectDiagnosticTime(item))}</td></tr>`
-  ).join("") : `<tr><td colspan="4" class="empty-row">${level ? "无匹配项" : "暂无诊断"}</td></tr>`;
+  view.visibleItems = items;
+  view.body.innerHTML = items.length ? items.map((item, index) => {
+    const source = projectDiagnosticSource(item);
+    const summary = ReleaseLite.projectDiagnosticSummary?.(item) ?? item.message;
+    return `<tr data-diagnostic-index="${index}" class="project-diagnostic-row"><td>${projectDiagnosticBadge(item)}</td>` +
+      `<td><button type="button" class="diagnostic-text-button diagnostic-summary text-break" aria-haspopup="dialog">${esc(summary)}</button></td>` +
+      `<td>${source ? `<button type="button" class="diagnostic-text-button diagnostic-file text-break">${esc(source)}</button>` : "—"}</td>` +
+      `<td class="text-nowrap">${esc(projectDiagnosticTime(item))}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="empty-row">${level ? "无匹配项" : "暂无诊断"}</td></tr>`;
 }
 function projectDiagnosticBadge(item) {
   const warning = item.level === "warning";
@@ -608,6 +615,117 @@ function projectDiagnosticBadge(item) {
 }
 function projectDiagnosticTime(item) {
   return new Date(item.time).toLocaleString("zh-CN", { hour12: false });
+}
+function projectDiagnosticSource(item) {
+  if (item.source) return item.source;
+  const webpack = item.message.match(/^(?:ERROR|WARNING) in (.+?)(?:\s+(\d+):(\d+)(?:-\d+(?::\d+)?)?)?$/);
+  if (!webpack) return "";
+  return webpack[2] ? `${webpack[1]}:${webpack[2]}:${webpack[3]}` : webpack[1];
+}
+function splitDiagnosticLocation(source) {
+  const position = source.match(/:(\d+)(?::(\d+))?$/);
+  return { path: position ? source.slice(0, position.index) : source, line: position?.[1], column: position?.[2] };
+}
+function vscodeDiagnosticUrl(source, rootPath) {
+  const file = splitDiagnosticLocation(source);
+  const path = file.path.replaceAll("\\", "/");
+  const absolute = /^(?:\/|[a-z]:\/)/i.test(path) ? path : `${rootPath.replaceAll("\\", "/").replace(/\/$/, "")}/${path}`;
+  if (!/^(?:\/|[a-z]:\/)/i.test(absolute) || (!rootPath && absolute !== path) || !path || path.includes("://")) return "";
+  const encoded = absolute.split("/").map((part, index) =>
+    index === 0 && /^[a-z]:$/i.test(part) ? part : encodeURIComponent(part),
+  ).join("/");
+  const location = new URL(`file://${encoded.startsWith("/") ? "" : "/"}${encoded}`).pathname;
+  const coordinates = [file.line, file.column].filter(Boolean).map((value) => `:${value.replace(/^0+$/, "1")}`).join("");
+  return `vscode://file${location}${coordinates}`;
+}
+async function copyProjectDiagnosticValue(value, status) {
+  const report = (message, type) => {
+    if (status) status.textContent = message;
+    else toast(message, type);
+  };
+  try {
+    await copyText(value);
+    report("已复制", "success");
+  } catch {
+    report("复制失败", "error");
+  }
+}
+function useProjectDiagnosticFile(event, source, rootPath, status) {
+  if (!event.ctrlKey && !event.metaKey) return copyProjectDiagnosticValue(source, status);
+  const url = vscodeDiagnosticUrl(source, rootPath);
+  if (url) location.href = url;
+  else if (status) status.textContent = "无法定位文件";
+  else toast("无法定位文件", "error");
+}
+function openProjectDiagnosticDrawer(view, index, trigger) {
+  const drawer = $("#projectDiagnosticDrawer");
+  renderProjectDiagnosticDrawer(view.visibleItems, index, view.rootPath);
+  trigger.focus();
+  drawer.showModal();
+}
+function renderProjectDiagnosticDrawer(items, index, rootPath) {
+  const item = items[index];
+  const source = projectDiagnosticSource(item);
+  const summary = ReleaseLite.projectDiagnosticSummary?.(item) ?? item.message;
+  const metadata = ReleaseLite.projectDiagnosticMetadata?.(item) ?? {};
+  const time = projectDiagnosticTime(item);
+  const { path, line, column } = splitDiagnosticLocation(source);
+  const position = line ? `第 ${line} 行${column ? ` · 第 ${column} 列` : ""}` : "";
+  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const url = source ? vscodeDiagnosticUrl(source, rootPath) : "";
+  const file = $("#projectDiagnosticDrawerFile");
+  const status = $("#projectDiagnosticDrawerStatus");
+  const openFile = $("#projectDiagnosticOpenFile");
+  const copyLog = $("#projectDiagnosticCopyLog");
+  const previous = $("#projectDiagnosticPrevious");
+  const next = $("#projectDiagnosticNext");
+  const translation = $("#projectDiagnosticDrawerTranslation");
+  $("#projectDiagnosticDrawerSummary").dataset.level = item.level;
+  $("#projectDiagnosticDrawerBadge").innerHTML = projectDiagnosticBadge(item);
+  $("#projectDiagnosticDrawerMessage").textContent = translation ? item.message : summary;
+  if (translation) {
+    translation.hidden = summary === item.message;
+    translation.textContent = translation.hidden ? "" : summary;
+  }
+  $("#projectDiagnosticDrawerTime").textContent = time;
+  $("#projectDiagnosticDrawerTime").dateTime = item.time;
+  $("#projectDiagnosticSourceField").hidden = !metadata.source;
+  $("#projectDiagnosticDrawerSource").textContent = metadata.source || "";
+  $("#projectDiagnosticRuleField").hidden = !metadata.rule;
+  $("#projectDiagnosticDrawerRuleLabel").textContent = metadata.source === "TypeScript" ? "诊断代码" : "规则";
+  $("#projectDiagnosticDrawerRule").textContent = metadata.rule || "";
+  $("#projectDiagnosticPositionField").hidden = !position;
+  $("#projectDiagnosticDrawerPosition").textContent = position;
+  $("#projectDiagnosticDrawerRaw").textContent = item.raw || "暂无原始输出";
+  $("#projectDiagnosticDrawerLocation").hidden = !source;
+  $("#projectDiagnosticDrawerFilename").textContent = path.slice(separator + 1);
+  $("#projectDiagnosticDrawerDirectory").textContent = path.slice(0, separator + 1);
+  $("#projectDiagnosticDrawerCount").textContent = `第 ${index + 1} 条 / 共 ${items.length} 条`;
+  $("#projectDiagnosticDrawerBody").scrollTop = 0;
+  status.textContent = "";
+  openFile.hidden = !url;
+  if (url) openFile.href = url;
+  else openFile.removeAttribute("href");
+  file.onclick = (event) => useProjectDiagnosticFile(event, source, rootPath, status);
+  file.oncontextmenu = (event) => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    useProjectDiagnosticFile(event, source, rootPath, status);
+  };
+  $("#projectDiagnosticCopyLocation").onclick = () => copyProjectDiagnosticValue(source, status);
+  copyLog.disabled = !item.raw;
+  copyLog.onclick = () => copyProjectDiagnosticValue(item.raw, status);
+  $("#projectDiagnosticCopyAll").onclick = () => copyProjectDiagnosticValue([
+    summary,
+    metadata.source && [metadata.source, metadata.rule].filter(Boolean).join(" · "),
+    time,
+    source,
+    item.raw || item.message,
+  ].filter(Boolean).join("\n"), status);
+  previous.disabled = index === 0;
+  next.disabled = index === items.length - 1;
+  previous.onclick = () => renderProjectDiagnosticDrawer(items, index - 1, rootPath);
+  next.onclick = () => renderProjectDiagnosticDrawer(items, index + 1, rootPath);
 }
 function filterProjectDiagnostics(level) {
   if (!projectDiagnosticsView) return;
@@ -619,8 +737,9 @@ async function refreshProjectDiagnostics() {
   if (!view?.body.isConnected || view.loading || currentDetailTab(view.id) !== "errors") return;
   view.loading = true;
   try {
-    const { items } = await api(`/api/projects/${view.id}/diagnostics`);
+    const { items, root_path: rootPath } = await api(`/api/projects/${view.id}/diagnostics`);
     if (projectDiagnosticsView !== view || currentDetailTab(view.id) !== "errors") return;
+    if (rootPath) view.rootPath = rootPath;
     const signature = JSON.stringify(items);
     if (signature === view.signature) return;
     view.items = items;
@@ -1201,7 +1320,7 @@ async function details(id, tab = "info", fromRoute = false) {
     tab === "errors" ? api(`/api/projects/${id}/diagnostics`) : null,
   ]);
   if (tab === "errors" && currentDetailTab(id) !== tab) return;
-  renderDetail(p, tab, run.text, dep, summary, false, errors?.items);
+  renderDetail(p, tab, run.text, dep, summary, false, errors?.items, errors?.root_path);
   activatePage("detail");
 }
 function openEditor(id, fromRoute = false) {
@@ -1247,7 +1366,7 @@ function openEditor(id, fromRoute = false) {
   );
   activatePage("detail");
 }
-function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []) {
+function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = [], diagnosticRootPath = p.root_path) {
   closeTerminal();
   const x = p.process || {};
   if (tab === "terminal" && !x.running && !p.dependency_updating) tab = "info";
@@ -1414,11 +1533,31 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
   renderCurrentPinButton();
   projectDiagnosticsView = tab === "errors" ? {
     id: p.id,
+    rootPath: diagnosticRootPath || "",
     body: $("#projectDiagnosticRows"),
     items: diagnostics,
     signature: JSON.stringify(diagnostics),
   } : null;
-  if (projectDiagnosticsView) renderProjectDiagnosticRows(projectDiagnosticsView);
+  if (projectDiagnosticsView) {
+    const view = projectDiagnosticsView;
+    const handleRow = (event) => {
+      const row = event.target.closest("[data-diagnostic-index]");
+      if (!row) return;
+      const index = Number(row.dataset.diagnosticIndex);
+      const item = view.visibleItems[index];
+      const source = projectDiagnosticSource(item);
+      if (event.target.closest(".diagnostic-file")) {
+        if (event.type === "contextmenu" && !event.ctrlKey) return;
+        event.preventDefault();
+        useProjectDiagnosticFile(event, source, view.rootPath);
+      } else if (event.type === "click" && (event.detail === 0 || !window.getSelection()?.toString())) {
+        openProjectDiagnosticDrawer(view, index, row.querySelector(".diagnostic-summary"));
+      }
+    };
+    view.body.onclick = handleRow;
+    view.body.oncontextmenu = handleRow;
+    renderProjectDiagnosticRows(view);
+  }
   setupProjectOptions();
   if (!isNew && (x.running || updating) && tab === "terminal") setTimeout(() => setupProjectTerminal(p.id, updating ? "dependencies" : "project"), 0);
 }

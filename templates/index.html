@@ -102,6 +102,61 @@
       <div id="directoryPicker"></div>
     </section>
   </dialog>
+  <dialog id="projectDiagnosticDrawer" class="project-diagnostic-drawer" aria-labelledby="projectDiagnosticDrawerTitle"
+    onclick="if (event.target === this) this.close()">
+    <header class="diagnostic-drawer-header">
+      <h2 id="projectDiagnosticDrawerTitle">诊断详情</h2>
+      <div class="diagnostic-drawer-actions">
+        <button id="projectDiagnosticPrevious" class="icon-button" type="button" aria-label="上一条"><i class="bi bi-chevron-up" aria-hidden="true"></i></button>
+        <button id="projectDiagnosticNext" class="icon-button" type="button" aria-label="下一条"><i class="bi bi-chevron-down" aria-hidden="true"></i></button>
+        <form method="dialog"><button class="icon-button" type="submit" aria-label="关闭诊断详情" autofocus><i class="bi bi-x-lg" aria-hidden="true"></i></button></form>
+      </div>
+    </header>
+    <div id="projectDiagnosticDrawerBody" class="diagnostic-drawer-body">
+      <div id="projectDiagnosticDrawerSummary" class="diagnostic-drawer-summary" aria-live="polite">
+        <div>
+          <h3 id="projectDiagnosticDrawerMessage"></h3>
+          <p id="projectDiagnosticDrawerTranslation" class="diagnostic-drawer-translation" hidden></p>
+        </div>
+        <span id="projectDiagnosticDrawerBadge"></span>
+      </div>
+      <section>
+        <h3>基本信息</h3>
+        <dl class="diagnostic-details">
+          <div id="projectDiagnosticSourceField"><dt>诊断来源</dt><dd id="projectDiagnosticDrawerSource"></dd></div>
+          <div id="projectDiagnosticRuleField"><dt id="projectDiagnosticDrawerRuleLabel">规则</dt><dd><code id="projectDiagnosticDrawerRule"></code></dd></div>
+          <div><dt>发现时间</dt><dd><time id="projectDiagnosticDrawerTime"></time></dd></div>
+          <div id="projectDiagnosticPositionField"><dt>代码位置</dt><dd id="projectDiagnosticDrawerPosition"></dd></div>
+        </dl>
+      </section>
+      <section id="projectDiagnosticDrawerLocation">
+        <div class="diagnostic-section-heading">
+          <h3>文件位置</h3>
+          <button id="projectDiagnosticCopyLocation" class="icon-button" type="button" aria-label="复制文件位置"><i class="bi bi-copy" aria-hidden="true"></i></button>
+        </div>
+        <div class="diagnostic-file-card">
+          <i class="bi bi-code-slash" aria-hidden="true"></i>
+          <button id="projectDiagnosticDrawerFile" type="button" class="diagnostic-text-button diagnostic-card-path">
+            <strong id="projectDiagnosticDrawerFilename"></strong>
+            <span id="projectDiagnosticDrawerDirectory"></span>
+          </button>
+          <a id="projectDiagnosticOpenFile" class="icon-button" aria-label="在 VS Code 中打开"><i class="bi bi-box-arrow-up-right" aria-hidden="true"></i></a>
+        </div>
+      </section>
+      <section>
+        <div class="diagnostic-section-heading">
+          <h3>原始输出</h3>
+          <button id="projectDiagnosticCopyLog" class="btn btn-outline-secondary btn-sm" type="button"><i class="bi bi-copy" aria-hidden="true"></i> 复制日志</button>
+        </div>
+        <pre id="projectDiagnosticDrawerRaw" class="log diagnostic-raw-output" aria-label="原始输出" tabindex="0"></pre>
+      </section>
+    </div>
+    <footer class="diagnostic-drawer-footer">
+      <span id="projectDiagnosticDrawerCount" class="muted"></span>
+      <small id="projectDiagnosticDrawerStatus" class="muted" role="status"></small>
+      <button id="projectDiagnosticCopyAll" class="btn btn-outline-secondary btn-sm" type="button"><i class="bi bi-copy" aria-hidden="true"></i> 复制诊断信息</button>
+    </footer>
+  </dialog>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
   <div id="bugNotificationContainer" class="issue-bug-notifications" aria-live="polite"></div>
   <script src="/static/vendor/socket.io/socket.io.min.js?v=4.7.5"></script>
@@ -119,7 +174,8 @@
   <script src="/static/project-forms.js"></script>
   <script src="/static/home-issues.js"></script>
   <script src="/static/settings.js"></script>
-  <script src="/static/app.js?v=project-diagnostics-v1"></script>
+  <script src="/static/project-diagnostic-summary.js?v=2"></script>
+  <script src="/static/app.js?v=project-diagnostics-v8"></script>
 </body>
 
 </html>

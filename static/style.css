@@ -1176,6 +1176,171 @@ dialog header button {
   border: 0;
   background: none;
 }
+.project-diagnostic-row {
+  cursor: pointer;
+}
+.project-diagnostic-row:hover > td {
+  background: #f8fafc;
+}
+.diagnostic-text-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--blue);
+}
+.diagnostic-text-button:hover {
+  background: transparent;
+  text-decoration: underline;
+}
+.diagnostic-file {
+  font-family: ui-monospace, monospace;
+}
+.project-diagnostic-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  height: 100dvh;
+  max-height: none;
+  width: min(660px, 100vw);
+  max-width: 100vw;
+  border-radius: 0;
+}
+.project-diagnostic-drawer[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.project-diagnostic-drawer .diagnostic-drawer-header {
+  margin: 0;
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--line);
+}
+.diagnostic-drawer-actions,
+.diagnostic-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.diagnostic-drawer-actions form {
+  margin: 0 0 0 3px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+}
+.project-diagnostic-drawer .icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  font-size: 15px;
+}
+.project-diagnostic-drawer .icon-button[hidden] {
+  display: none;
+}
+.project-diagnostic-drawer .icon-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.diagnostic-drawer-body {
+  overflow-y: auto;
+  padding: 20px 22px;
+}
+.diagnostic-drawer-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid #fecdca;
+  border-radius: 8px;
+  background: #fef3f2;
+  color: #912018;
+}
+.diagnostic-drawer-summary[data-level="warning"] {
+  border-color: #fedf89;
+  background: #fffaeb;
+  color: #93370d;
+}
+.diagnostic-drawer-summary h3 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.diagnostic-drawer-translation {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.diagnostic-drawer-body section {
+  margin-top: 20px;
+  padding: 0;
+  overflow: visible;
+  max-height: none;
+}
+.diagnostic-drawer-body section h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+.diagnostic-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 20px;
+  margin: 12px 0 0;
+}
+.diagnostic-details dt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.diagnostic-details dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+.diagnostic-file-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.diagnostic-file-card > .bi {
+  color: var(--blue);
+}
+.diagnostic-card-path {
+  overflow-wrap: anywhere;
+}
+.diagnostic-card-path strong,
+.diagnostic-card-path span {
+  display: block;
+}
+.diagnostic-card-path span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.project-diagnostic-drawer .diagnostic-raw-output {
+  margin: 8px 0 0;
+  max-height: none;
+  overflow-wrap: anywhere;
+}
+.diagnostic-drawer-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 12px 22px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.diagnostic-drawer-footer .btn {
+  margin-left: auto;
+}
 label {
   display: block;
   margin: 12px 0;
