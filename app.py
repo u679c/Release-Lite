@@ -674,7 +674,12 @@ def overview():
     projects = rows("SELECT * FROM projects ORDER BY name")
     diagnostic_states = {
         item["project_id"]: item
-        for item in rows("SELECT project_id,item_count,alert_version FROM project_diagnostics")
+        for item in rows(
+            """SELECT project_id, item_count, alert_version,
+                      (SELECT COUNT(*) FROM json_each(project_diagnostics.items)
+                       WHERE json_extract(value, '$.level') = 'error') AS error_count
+               FROM project_diagnostics"""
+        )
     }
     with deploy_locks_guard:
         updating_dependencies = set(dependency_locks)
@@ -682,11 +687,16 @@ def overview():
         p["process"] = process_info(p)
         p["dependency_updating"] = p["id"] in updating_dependencies
         diagnostics = diagnostic_states.get(p["id"])
-        if diagnostics is None and p["process"]["running"]:
+        if diagnostics is None:
             items, alert_version = runtime_diagnostics(p["id"])
-            diagnostics = {"item_count": len(items), "alert_version": alert_version}
-        p["diagnostic_count"] = diagnostics["item_count"] if diagnostics else 0
-        p["diagnostic_alert_version"] = diagnostics["alert_version"] if diagnostics else 0
+            diagnostics = {
+                "item_count": len(items),
+                "error_count": sum(item["level"] == "error" for item in items),
+                "alert_version": alert_version if p["process"]["running"] else 0,
+            }
+        p["diagnostic_count"] = diagnostics["item_count"]
+        p["diagnostic_error_count"] = diagnostics["error_count"]
+        p["diagnostic_alert_version"] = diagnostics["alert_version"]
     memory, disk = system_memory_details(), system_disk_usage()
     return jsonify(
         {

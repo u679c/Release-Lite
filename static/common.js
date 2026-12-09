@@ -20,6 +20,12 @@ window.ReleaseLite = {
       "'": "&#39;"
     })[char]);
   },
+  setCountBadge(badge, count, label, noun) {
+    if (!badge) return;
+    badge.hidden = !count;
+    badge.textContent = count || "";
+    badge.parentElement.setAttribute("aria-label", count ? `${label}，${count} 条${noun}` : label);
+  },
   async request(url, options = {}) {
     const {
       headers,

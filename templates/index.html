@@ -33,6 +33,7 @@
         <button class="nav-link" data-page="projects" title="项目管理" aria-label="项目管理" onclick="showPage('projects')">
           <span class="nav-icon"><i class="bi bi-box-seam" aria-hidden="true"></i></span><span
             class="nav-label">项目管理</span>
+          <span id="projectMenuDiagnosticCount" class="diagnostic-count-badge" aria-hidden="true" hidden></span>
         </button>
         <button class="nav-link issue-menu-toggle" id="issueMenuToggle" type="button" data-issue-kind="overview"
           title="需求与 Bug 管理" aria-label="需求与 Bug 管理" aria-controls="issueMenu" aria-expanded="false"
@@ -164,7 +165,7 @@
   <script src="/static/vendor/xterm/xterm-addon-fit.min.js?v=0.8.0"></script>
   <script src="/static/vendor/viewerjs/viewer.min.js?v=1.11.7"></script>
   <script src="/static/vendor/coloris/coloris.min.js?v=0.25.0"></script>
-  <script src="/static/common.js"></script>
+  <script src="/static/common.js?v=count-badge-v1"></script>
   <script src="{{ url_for('issue_management.static', filename='filter-controls.js') }}"></script>
   <script src="{{ url_for('issue_management.static', filename='condition-builder.js') }}"></script>
   <script src="{{ url_for('issue_management.static', filename='dashboard.js') }}"></script>
@@ -175,7 +176,7 @@
   <script src="/static/home-issues.js"></script>
   <script src="/static/settings.js"></script>
   <script src="/static/project-diagnostic-summary.js?v=2"></script>
-  <script src="/static/app.js?v=project-diagnostics-v8"></script>
+  <script src="/static/app.js?v=project-diagnostics-v9"></script>
 </body>
 
 </html>

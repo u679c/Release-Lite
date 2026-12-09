@@ -613,6 +613,28 @@ function projectDiagnosticBadge(item) {
   const warning = item.level === "warning";
   return `<span class="badge rounded-pill ${warning ? "text-bg-warning" : "text-bg-danger"}">${warning ? "警告" : "错误"}</span>`;
 }
+function projectDiagnosticCountBadge(count) {
+  return count
+    ? `<span class="diagnostic-count-badge" aria-hidden="true">${esc(count)}</span><span class="visually-hidden">，${esc(count)} 条错误</span>`
+    : "";
+}
+function renderProjectDiagnosticCounts() {
+  const total = projectList.reduce((count, project) => count + (project.diagnostic_error_count || 0), 0);
+  ReleaseLite.setCountBadge($("#projectMenuDiagnosticCount"), total, "项目管理", "错误");
+  const detailBadge = $("#projectDetailDiagnosticCount");
+  if (detailBadge) {
+    const project = projectList.find((item) => item.id === Number(detailBadge.dataset.projectId));
+    ReleaseLite.setCountBadge(detailBadge, project?.diagnostic_error_count || 0, "ERR管理", "错误");
+  }
+}
+function updateProjectDiagnosticErrorCount(projectId, items) {
+  const project = projectList.find((item) => item.id === projectId);
+  const count = items.filter((item) => item.level === "error").length;
+  if (!project || project.diagnostic_error_count === count) return;
+  project.diagnostic_error_count = count;
+  renderProjectDiagnosticCounts();
+  renderProjects();
+}
 function projectDiagnosticTime(item) {
   return new Date(item.time).toLocaleString("zh-CN", { hour12: false });
 }
@@ -739,6 +761,7 @@ async function refreshProjectDiagnostics() {
   try {
     const { items, root_path: rootPath } = await api(`/api/projects/${view.id}/diagnostics`);
     if (projectDiagnosticsView !== view || currentDetailTab(view.id) !== "errors") return;
+    updateProjectDiagnosticErrorCount(view.id, items);
     if (rootPath) view.rootPath = rootPath;
     const signature = JSON.stringify(items);
     if (signature === view.signature) return;
@@ -765,6 +788,7 @@ async function refresh() {
   try {
     const d = await api("/api/overview");
     projectList = d.projects;
+    renderProjectDiagnosticCounts();
     pinnedProjectsLoaded = true;
     const projectIds = new Set(projectList.map((project) => project.id));
     updateProjectErrorAlerts(projectList, projectIds);
@@ -835,7 +859,7 @@ function card(p) {
     `<tr class="project-row" onclick="toggleProjectRow(event,${p.id})">` +
     `<td class="project-select-cell"><input class="form-check-input project-select" type="checkbox" data-project-id="${p.id}" aria-label="选择项目 ${esc(p.name)}" ${selectedProjectIds.has(p.id) ? "checked" : ""} ${projectBatchRunning ? "disabled" : ""} onchange="toggleProjectSelection(${p.id},this.checked)"></td>` +
     `<td>` +
-    `<div class="project-name">${esc(p.name)}</div>` +
+    `<div class="project-name">${esc(p.name)}${projectDiagnosticCountBadge(p.diagnostic_error_count)}</div>` +
     `<div class="project-path">${esc(p.root_path)}</div></td>` +
     `<td>${p.is_git ? esc(p.branch) : ""}</td>` +
     `<td>${status(p)}</td>` +
@@ -1319,7 +1343,10 @@ async function details(id, tab = "info", fromRoute = false) {
     api(`/api/projects/${id}/logs/summary`),
     tab === "errors" ? api(`/api/projects/${id}/diagnostics`) : null,
   ]);
-  if (tab === "errors" && currentDetailTab(id) !== tab) return;
+  if (tab === "errors") {
+    if (currentDetailTab(id) !== tab) return;
+    updateProjectDiagnosticErrorCount(id, errors.items);
+  }
   renderDetail(p, tab, run.text, dep, summary, false, errors?.items, errors?.root_path);
   activatePage("detail");
 }
@@ -1520,7 +1547,7 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
     `<button class="detail-tab ${tab === "config" ? "active" : ""}" onclick="showDetailTab('config')">项目配置` +
     `</button>` +
     `<button class="detail-tab ${tab === "logs" ? "active" : ""}" onclick="showDetailTab('logs')">日志` +
-    `</button>${!isNew ? `<button class="detail-tab ${tab === "errors" ? "active" : ""}" onclick="showDetailTab('errors')">ERR管理</button>` : ""}${
+    `</button>${!isNew ? `<button class="detail-tab ${tab === "errors" ? "active" : ""}" onclick="showDetailTab('errors')">ERR管理<span id="projectDetailDiagnosticCount" class="diagnostic-count-badge" data-project-id="${p.id}" aria-hidden="true" hidden></span></button>` : ""}${
       !isNew && (x.running || updating)
         ? `<button class="detail-tab ${tab === "terminal" ? "active" : ""}" onclick="showDetailTab('terminal')">${updating ? "依赖更新终端" : "终端"}</button>`
         : ""
@@ -1531,6 +1558,7 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
     (tab === "errors" ? `<section class="detail-panel active" data-tab="errors">${errorPanel}</section>` : "") +
     (!isNew && (x.running || updating) ? `<section class="detail-panel ${tab === "terminal" ? "active" : ""}" data-tab="terminal">${terminal}</section>` : "");
   renderCurrentPinButton();
+  renderProjectDiagnosticCounts();
   projectDiagnosticsView = tab === "errors" ? {
     id: p.id,
     rootPath: diagnosticRootPath || "",

@@ -114,6 +114,34 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.diagnostic-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: rgb(255, 40, 46);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar .diagnostic-count-badge {
+  margin-left: 2px;
+}
+.sidebar-collapsed .sidebar [data-page="projects"] {
+  position: relative;
+}
+.sidebar-collapsed .sidebar .diagnostic-count-badge {
+  position: absolute;
+  inset: 2px 0 auto auto;
+  margin: 0;
+}
 .sidebar .nav-link:hover {
   color: #fff;
   background: #1c2a3f;
@@ -1060,6 +1088,8 @@ body {
   color: #606266;
 }
 .project-name {
+  display: flex;
+  align-items: center;
   color: #303133;
   font-weight: 650;
   font-size: 14px;
@@ -1579,6 +1609,8 @@ a {
   padding: 0 23px;
 }
 .detail-tab {
+  display: inline-flex;
+  align-items: center;
   border: 0 !important;
   border-radius: 0 !important;
   background: transparent !important;
