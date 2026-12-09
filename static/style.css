@@ -1407,6 +1407,7 @@ a {
 }
 .detail-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 26px;
   border-bottom: 1px solid var(--line);
   margin: 0 -23px 24px;
@@ -1419,6 +1420,7 @@ a {
   padding: 0 1px 12px !important;
   color: var(--muted) !important;
   font-weight: 500;
+  white-space: nowrap;
 }
 .detail-tab.active {
   color: var(--blue) !important;
@@ -1802,6 +1804,6 @@ a {
     gap: 6px;
   }
   .detail-tabs {
-    gap: 18px;
+    gap: 8px 18px;
   }
 }

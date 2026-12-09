@@ -27,6 +27,7 @@ from flask import Flask, abort, jsonify, render_template, request
 from flask_socketio import SocketIO
 
 from issue_management import init_app as init_issue_management
+from project_log_writer import RuntimeDiagnosticSnapshot
 from system_metrics import server_ip, system_disk_usage, system_memory_details
 
 
@@ -47,6 +48,8 @@ dependency_locks = {}
 deploy_locks_guard = threading.Lock()
 terminal_sessions = {}
 terminal_sessions_guard = threading.Lock()
+runtime_diagnostic_snapshots = {}
+runtime_diagnostic_snapshots_guard = threading.Lock()
 
 
 SCHEMA = """
@@ -73,6 +76,11 @@ CREATE TABLE IF NOT EXISTS process_state (
  project_id INTEGER PRIMARY KEY, pid INTEGER, started_at TEXT, command TEXT, expected_running INTEGER NOT NULL DEFAULT 0,
  subproject TEXT DEFAULT '',
  updated_at TEXT NOT NULL, FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+CREATE TABLE IF NOT EXISTS project_diagnostics (
+ project_id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]',
+ item_count INTEGER NOT NULL DEFAULT 0, alert_version INTEGER NOT NULL DEFAULT 0,
+ FOREIGN KEY(project_id) REFERENCES projects(id)
 );
 CREATE TABLE IF NOT EXISTS operation_logs (
  id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, action TEXT NOT NULL, operator TEXT,
@@ -249,10 +257,8 @@ def log_file(project_id, deployment_id):
 
 
 def project_log_path(project_id, kind):
-    if kind == "runtime":
-        return LOG_DIR / f"project-{project_id}-runtime.log"
-    if kind == "dependencies":
-        return LOG_DIR / f"project-{project_id}-dependencies.log"
+    if kind in {"runtime", "dependencies", "errors"}:
+        return LOG_DIR / f"project-{project_id}-{kind}.log"
     if kind == "deploy":
         latest = one(
             "SELECT log_path FROM deployments WHERE project_id=? ORDER BY id DESC LIMIT 1",
@@ -266,11 +272,18 @@ def project_log_path(project_id, kind):
     abort(404)
 
 
+LOG_LABELS = {
+    "runtime": "运行日志",
+    "dependencies": "依赖更新日志",
+    "deploy": "代码更新日志",
+    "errors": "诊断日志",
+}
+
+
 def managed_log_entries(project_id=None, kind=None, sort="size_desc"):
     projects = {item["id"]: item["name"] for item in rows("SELECT id,name FROM projects")}
     entries = []
-    pattern = re.compile(r"^project-(\d+)-(runtime|dependencies|deployment-\d+)\.log$")
-    labels = {"runtime": "运行日志", "dependencies": "依赖更新日志", "deploy": "代码更新日志"}
+    pattern = re.compile(r"^project-(\d+)-(runtime|dependencies|errors|deployment-\d+)\.log$")
     for path in LOG_DIR.glob("project-*.log"):
         match = pattern.match(path.name)
         if not match:
@@ -292,7 +305,7 @@ def managed_log_entries(project_id=None, kind=None, sort="size_desc"):
                 "project_id": pid,
                 "project_name": projects.get(pid, f"已删除项目 #{pid}"),
                 "kind": log_kind,
-                "kind_label": labels[log_kind],
+                "kind_label": LOG_LABELS[log_kind],
                 "size": stat.st_size,
                 "updated_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc)
                 .astimezone()
@@ -317,17 +330,21 @@ def read_log_tail(path, limit=100000):
         return text.replace("\r\n", "\n").replace("\r", "\n")[-limit:]
 
 
-def pane_log_command(logfile):
-    """Return a portable, line-buffered command for tmux pipe-pane."""
-    script = """import sys
-from datetime import datetime
+def runtime_diagnostics(project_id):
+    with runtime_diagnostic_snapshots_guard:
+        snapshot = runtime_diagnostic_snapshots.get(project_id)
+        if snapshot is None:
+            snapshot = RuntimeDiagnosticSnapshot()
+            runtime_diagnostic_snapshots[project_id] = snapshot
+        snapshot.update(project_log_path(project_id, "runtime"))
+        return snapshot.items, snapshot.alert_version
 
-with open(sys.argv[1], 'a', encoding='utf-8') as output:
-    for line in sys.stdin:
-        output.write(f'[{datetime.now():%Y-%m-%d %H:%M:%S}] {line}')
-        output.flush()
-"""
-    return f"{shlex.quote(sys.executable)} -u -c {shlex.quote(script)} {shlex.quote(str(logfile))}"
+
+def pane_log_command(logfile, project_id=None, run_id=None):
+    args = [sys.executable, "-u", str(BASE_DIR / "project_log_writer.py"), str(logfile)]
+    if run_id is not None:
+        args.extend((str(DB_PATH), str(project_id), run_id))
+    return shlex.join(args)
 
 
 def run_command(command, cwd, env, logfile, title):
@@ -655,11 +672,21 @@ def notification_test():
 @app.get("/api/overview")
 def overview():
     projects = rows("SELECT * FROM projects ORDER BY name")
+    diagnostic_states = {
+        item["project_id"]: item
+        for item in rows("SELECT project_id,item_count,alert_version FROM project_diagnostics")
+    }
     with deploy_locks_guard:
         updating_dependencies = set(dependency_locks)
     for p in projects:
         p["process"] = process_info(p)
         p["dependency_updating"] = p["id"] in updating_dependencies
+        diagnostics = diagnostic_states.get(p["id"])
+        if diagnostics is None and p["process"]["running"]:
+            items, alert_version = runtime_diagnostics(p["id"])
+            diagnostics = {"item_count": len(items), "alert_version": alert_version}
+        p["diagnostic_count"] = diagnostics["item_count"] if diagnostics else 0
+        p["diagnostic_alert_version"] = diagnostics["alert_version"] if diagnostics else 0
     memory, disk = system_memory_details(), system_disk_usage()
     return jsonify(
         {
@@ -827,6 +854,7 @@ def delete_project(project_id):
     stop_project(p)
     with closing(db()) as c:
         c.execute("DELETE FROM requirement_project_bindings WHERE project_id=?", (project_id,))
+        c.execute("DELETE FROM project_diagnostics WHERE project_id=?", (project_id,))
         c.execute("DELETE FROM projects WHERE id=?", (project_id,))
         c.commit()
     audit(None, "删除项目", p["name"])
@@ -919,18 +947,40 @@ def directories():
 def logs(project_id, kind):
     project_or_404(project_id)
     path = project_log_path(project_id, kind)
-    if not path.exists():
+    try:
+        return jsonify(text=read_log_tail(path))
+    except FileNotFoundError:
         return jsonify(text="暂无日志")
-    return jsonify(text=read_log_tail(path))
+
+
+@app.get("/api/projects/<int:project_id>/diagnostics")
+def project_diagnostics(project_id):
+    project = project_or_404(project_id)
+    snapshot = one("SELECT items FROM project_diagnostics WHERE project_id=?", (project_id,))
+    if snapshot is None:
+        items, _ = runtime_diagnostics(project_id)
+    else:
+        items = json.loads(snapshot["items"])
+        if any("raw" not in item for item in items):
+            from_log, _ = runtime_diagnostics(project_id)
+            fields = ("level", "source", "message")
+            raw_by_diagnostic = {tuple(item[key] for key in fields): item["raw"] for item in from_log}
+            for item in items:
+                if "raw" not in item:
+                    item["raw"] = raw_by_diagnostic.get(tuple(item[key] for key in fields), "")
+    return jsonify(items=items, root_path=str(Path(project["root_path"]).expanduser().resolve()))
 
 
 @app.get("/api/projects/<int:project_id>/logs/summary")
 def log_summary(project_id):
     project_or_404(project_id)
     sizes = {}
-    for kind in ("runtime", "deploy", "dependencies"):
+    for kind in LOG_LABELS:
         path = project_log_path(project_id, kind)
-        sizes[f"{kind}_size"] = path.stat().st_size if path.exists() else 0
+        try:
+            sizes[f"{kind}_size"] = path.stat().st_size
+        except FileNotFoundError:
+            sizes[f"{kind}_size"] = 0
     return jsonify(sizes)
 
 
@@ -938,7 +988,7 @@ def log_summary(project_id):
 def storage_logs():
     project_id = request.args.get("project_id", type=int)
     kind = request.args.get("kind") or ""
-    if kind not in {"", "runtime", "deploy", "dependencies"}:
+    if kind and kind not in LOG_LABELS:
         return jsonify(error="不支持的日志类型"), 400
     sort = request.args.get("sort") or "size_desc"
     if sort not in {"size_desc", "size_asc"}:
@@ -988,11 +1038,12 @@ def delete_storage_logs():
 def clear_log(project_id, kind):
     project_or_404(project_id)
     path = project_log_path(project_id, kind)
-    if path.exists():
-        with open(path, "w", encoding="utf-8"):
-            pass
-    labels = {"runtime": "运行", "deploy": "代码更新", "dependencies": "依赖更新"}
-    audit(project_id, f"清除{labels[kind]}日志", str(path))
+    try:
+        with path.open("r+b") as stream:
+            stream.truncate(0)
+    except FileNotFoundError:
+        pass
+    audit(project_id, f"清除{LOG_LABELS[kind]}", str(path))
     return jsonify(ok=True)
 
 
@@ -1110,7 +1161,13 @@ def launch_project_terminal(project, root, env, logfile, command):
     )
     try:
         subprocess.run(
-            ["tmux", "pipe-pane", "-o", "-t", name, pane_log_command(logfile)], check=True
+            ["tmux", "pipe-pane", "-o", "-t", name, pane_log_command(logfile, project["id"], channel)], check=True
+        )
+        write(
+            """INSERT INTO project_diagnostics(project_id,run_id) VALUES(?,?)
+               ON CONFLICT(project_id) DO UPDATE SET run_id=excluded.run_id,
+               items='[]',item_count=0,alert_version=0""",
+            (project["id"], channel),
         )
         subprocess.run(["tmux", "wait-for", "-S", channel], check=True)
         for _ in range(10):

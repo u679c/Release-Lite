@@ -183,6 +183,8 @@ POST /webhook/<project_id>/<secret>
 
 运行日志、代码更新日志和依赖更新日志保存在 `data/logs/`。单次查看最多返回末尾 100000 个字符；「代码更新日志」指最新一次更新记录的日志。
 
+项目详情的「ERR管理」实时显示本次运行的编译诊断，可按「警告」和「错误」筛选。编译器输出新的检查结果后，表格会移除已修复的诊断。项目停止后保留最后一次结果，下次启动时清空。面板打开时会提醒新增诊断，授权后可接收浏览器通知。缺少当前诊断快照时，面板会从最近一次启动后的运行日志恢复诊断。
+
 终端连接项目已经运行的 tmux 会话，或正在执行的依赖更新会话。离开终端页面会断开浏览器连接，项目会话继续在后台运行。关闭 tmux 项目会话会停止该项目。
 
 常用 tmux 操作：先按 `Ctrl-b`，再按 `%` 纵向分屏、`"` 横向分屏。面板字号和 bug 工作台分栏比例保存在当前浏览器的 `localStorage` 中。
@@ -286,7 +288,8 @@ lark-cli auth status --json --verify
 | `GET` | `/api/node-versions`、`/api/directories` | NVM 版本和服务器目录 |
 | `POST` | `/api/discover-scripts` | 发现指定目录的脚本 |
 | `GET` | `/api/projects/<id>/scripts` | 发现已有项目目录的脚本 |
-| `GET` | `/api/projects/<id>/logs/<kind>`、`/api/projects/<id>/logs/summary` | 日志正文与大小；`kind` 为 `runtime`、`deploy` 或 `dependencies` |
+| `GET` | `/api/projects/<id>/logs/<kind>`、`/api/projects/<id>/logs/summary` | 日志正文与大小，`kind` 为 `runtime`、`deploy`、`dependencies` 或 `errors` |
+| `GET` | `/api/projects/<id>/diagnostics` | 查看本次运行的当前编译诊断 |
 | `POST` | `/api/projects/<id>/logs/<kind>/clear` | 清空对应日志 |
 | `GET` | `/api/projects/<id>/deployments` | 最近 50 条更新记录 |
 | `POST` | `/api/projects/<id>/rollback/<deployment_id>` | 回退到成功记录的 revision |

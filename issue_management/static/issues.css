@@ -82,6 +82,9 @@
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+.issue-bug-notification-close + .btn {
+  margin-top: 10px;
+}
 .issue-bug-notification-close {
   position: absolute;
   top: 10px;

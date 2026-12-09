@@ -9,15 +9,18 @@ window.BugNotifications = (() => {
     notice.setAttribute("role", "status");
     const heading = document.createElement("strong");
     heading.textContent = message.title;
-    const body = document.createElement("p");
-    body.textContent = message.body;
     const close = document.createElement("button");
     close.type = "button";
     close.className = "issue-bug-notification-close";
     close.setAttribute("aria-label", "关闭通知");
     close.textContent = "×";
     close.addEventListener("click", () => notice.remove());
-    notice.append(heading, close, body);
+    notice.append(heading, close);
+    if (message.body) {
+      const body = document.createElement("p");
+      body.textContent = message.body;
+      notice.appendChild(body);
+    }
     if (message.onOpen) {
       const view = document.createElement("button");
       view.type = "button";

@@ -110,7 +110,10 @@ const pageTabLabels = new Map([
   ["settings", "设置"],
 ]);
 const openedPageTabs = new Map();
-const detailTabLabels = { info: "项目信息", config: "项目配置", logs: "日志", terminal: "终端" };
+const detailTabLabels = { info: "项目信息", config: "项目配置", logs: "日志", errors: "ERR管理", terminal: "终端" };
+const projectErrorAlerts = new Map();
+const projectDiagnosticLevels = new Map();
+let projectDiagnosticsView = null;
 const pinnedPagesStorageKey = "release-lite-pinned-pages";
 const pinnedGroupThresholdStorageKey = "release-lite-pinned-group-threshold";
 let pinnedGroupThreshold = 5;
@@ -143,7 +146,7 @@ try {
 try {
   const saved = JSON.parse(localStorage.getItem(pinnedPagesStorageKey) || "[]");
   if (Array.isArray(saved)) {
-    pinnedPages = saved.filter((item) => item && typeof item.route === "string" && (/^detail\/\d+\/(info|config|logs|terminal)(\?subproject=[^&]*)?$/.test(item.route) || (item.route.startsWith("bugs?") && new URLSearchParams(item.route.slice(5)).has("active_bug"))));
+    pinnedPages = saved.filter((item) => item && typeof item.route === "string" && (/^detail\/\d+\/(info|config|logs|errors|terminal)(\?subproject=[^&]*)?$/.test(item.route) || (item.route.startsWith("bugs?") && new URLSearchParams(item.route.slice(5)).has("active_bug"))));
     pinnedPages = [...new Map(pinnedPages.map((item) => [item.route, { route: item.route, label: typeof item.label === "string" ? item.label : undefined }])).values()];
   }
 } catch {}
@@ -535,7 +538,7 @@ async function applyRoute() {
   }
   if (page !== "detail") return activatePage(["overview", "projects", "operations", "tmux", "storage", "settings"].includes(page) ? page : "overview");
   const id = parts[1];
-  const tab = ["info", "config", "logs", "terminal"].includes(parts[2]) ? parts[2] : "info";
+  const tab = Object.hasOwn(detailTabLabels, parts[2]) ? parts[2] : "info";
   if (id === "new") return openEditor(null, true);
   if (!projectList.some((p) => p.id === Number(id)) || parameters.has("subproject")) await refresh();
   details(Number(id), tab, true);
@@ -547,12 +550,97 @@ function status(p) {
 function currentDetailTab(id) {
   const parts = location.hash.replace(/^#\/?/, "").split("?")[0].split("/");
   const tab = parts[2];
-  return parts[0] === "detail" && Number(parts[1]) === Number(id) && ["info", "config", "logs", "terminal"].includes(tab) ? tab : "info";
+  return parts[0] === "detail" && Number(parts[1]) === Number(id) && Object.hasOwn(detailTabLabels, tab) ? tab : "info";
 }
 function currentDetailSubproject(id) {
   const [path, query = ""] = location.hash.replace(/^#\/?/, "").split("?");
   const parts = path.split("/");
   return parts[0] === "detail" && Number(parts[1]) === Number(id) ? new URLSearchParams(query).get("subproject") || "" : "";
+}
+function updateProjectErrorAlerts(projects, projectIds) {
+  for (const [id, alert] of projectErrorAlerts) {
+    if (projectIds.has(id)) continue;
+    alert.notice?.remove?.();
+    alert.notice?.close?.();
+    projectErrorAlerts.delete(id);
+  }
+  for (const project of projects) {
+    const updatedAt = project.diagnostic_alert_version || 0;
+    const previous = projectErrorAlerts.get(project.id);
+    if (!previous) {
+      projectErrorAlerts.set(project.id, { updatedAt });
+      continue;
+    }
+    if (!project.diagnostic_count) {
+      previous.notice?.remove?.();
+      previous.notice?.close?.();
+      previous.notice = null;
+      continue;
+    }
+    if (updatedAt <= previous.updatedAt) continue;
+    previous.updatedAt = updatedAt;
+    previous.notice?.remove?.();
+    previous.notice?.close?.();
+    previous.notice = BugNotifications.show({
+      title: `${project.name} · 新增诊断`,
+      tag: `project-errors-${project.id}`,
+      onOpen: () => {
+        previous.notice?.remove?.();
+        projectDiagnosticLevels.delete(project.id);
+        navigate(`detail/${project.id}/errors`);
+      },
+    });
+  }
+}
+function renderProjectDiagnosticRows(view) {
+  const level = projectDiagnosticLevels.get(view.id);
+  const items = level ? view.items.filter((item) => item.level === level) : view.items;
+  view.body.innerHTML = items.length ? items.map((item) =>
+    `<tr><td>${projectDiagnosticBadge(item)}</td>` +
+    `<td class="text-break">${esc(item.message)}</td>` +
+    `<td class="text-break"><code>${esc(item.source || "—")}</code></td>` +
+    `<td class="text-nowrap">${esc(projectDiagnosticTime(item))}</td></tr>`
+  ).join("") : `<tr><td colspan="4" class="empty-row">${level ? "无匹配项" : "暂无诊断"}</td></tr>`;
+}
+function projectDiagnosticBadge(item) {
+  const warning = item.level === "warning";
+  return `<span class="badge rounded-pill ${warning ? "text-bg-warning" : "text-bg-danger"}">${warning ? "警告" : "错误"}</span>`;
+}
+function projectDiagnosticTime(item) {
+  return new Date(item.time).toLocaleString("zh-CN", { hour12: false });
+}
+function filterProjectDiagnostics(level) {
+  if (!projectDiagnosticsView) return;
+  projectDiagnosticLevels.set(projectDiagnosticsView.id, level);
+  renderProjectDiagnosticRows(projectDiagnosticsView);
+}
+async function refreshProjectDiagnostics() {
+  const view = projectDiagnosticsView;
+  if (!view?.body.isConnected || view.loading || currentDetailTab(view.id) !== "errors") return;
+  view.loading = true;
+  try {
+    const { items } = await api(`/api/projects/${view.id}/diagnostics`);
+    if (projectDiagnosticsView !== view || currentDetailTab(view.id) !== "errors") return;
+    const signature = JSON.stringify(items);
+    if (signature === view.signature) return;
+    view.items = items;
+    view.signature = signature;
+    renderProjectDiagnosticRows(view);
+  } catch (e) {
+    console.error(e);
+  } finally {
+    view.loading = false;
+  }
+}
+async function enableProjectErrorBrowserNotifications(button) {
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== "default") button.remove();
+    if (permission === "granted") toast("浏览器通知已开启", "success");
+    if (permission === "denied") toast("请在浏览器设置中允许通知", "info");
+  } catch (e) {
+    toast(e.message, "error");
+  }
 }
 async function refresh() {
   try {
@@ -560,6 +648,7 @@ async function refresh() {
     projectList = d.projects;
     pinnedProjectsLoaded = true;
     const projectIds = new Set(projectList.map((project) => project.id));
+    updateProjectErrorAlerts(projectList, projectIds);
     for (const key of openedPageTabs.keys()) {
       if (key.startsWith("detail/") && key !== "detail/new" && !projectIds.has(Number(key.split("/")[1]))) openedPageTabs.delete(key);
     }
@@ -1105,8 +1194,14 @@ async function details(id, tab = "info", fromRoute = false) {
   if (!fromRoute) return navigate(`detail/${id}/${tab}`);
   const p = projectList.find((x) => x.id === id);
   if (!p) return;
-  const [run, dep, summary] = await Promise.all([api(`/api/projects/${id}/logs/runtime`), api(`/api/projects/${id}/deployments`), api(`/api/projects/${id}/logs/summary`)]);
-  renderDetail(p, tab, run.text, dep, summary, false);
+  const [run, dep, summary, errors] = await Promise.all([
+    api(`/api/projects/${id}/logs/runtime`),
+    api(`/api/projects/${id}/deployments`),
+    api(`/api/projects/${id}/logs/summary`),
+    tab === "errors" ? api(`/api/projects/${id}/diagnostics`) : null,
+  ]);
+  if (tab === "errors" && currentDetailTab(id) !== tab) return;
+  renderDetail(p, tab, run.text, dep, summary, false, errors?.items);
   activatePage("detail");
 }
 function openEditor(id, fromRoute = false) {
@@ -1152,7 +1247,7 @@ function openEditor(id, fromRoute = false) {
   );
   activatePage("detail");
 }
-function renderDetail(p, tab, runtime, deps, logSummary, isNew) {
+function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []) {
   closeTerminal();
   const x = p.process || {};
   if (tab === "terminal" && !x.running && !p.dependency_updating) tab = "info";
@@ -1232,6 +1327,18 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew) {
     `<div class="tabs">` +
     `<button onclick="showLog('runtime', ${logSummary.runtime_size})">运行日志` +
     `</button>${p.is_git ? `<button onclick="showLog('deploy', ${logSummary.deploy_size})">代码更新日志</button>` : ""}${hasDependencyLog ? `<button onclick="showLog('dependencies', ${logSummary.dependencies_size || 0})">依赖更新日志</button>` : ""}</div><pre class="log" id="log">${esc(runtime || "暂无运行日志")}</pre>`;
+  const canRequestNotifications = window.isSecureContext && "Notification" in window && Notification.permission === "default";
+  const diagnosticLevel = projectDiagnosticLevels.get(p.id) || "";
+  const errorPanel =
+    `<div class="d-flex flex-wrap align-items-center gap-2 mb-3">` +
+    `<select class="form-select form-select-sm w-auto me-auto" aria-label="诊断级别" onchange="filterProjectDiagnostics(this.value)">` +
+    `<option value="">全部级别</option><option value="warning"${diagnosticLevel === "warning" ? " selected" : ""}>警告</option>` +
+    `<option value="error"${diagnosticLevel === "error" ? " selected" : ""}>错误</option></select>` +
+    (canRequestNotifications ? `<button type="button" class="btn btn-outline-secondary btn-sm" onclick="enableProjectErrorBrowserNotifications(this)">开启浏览器通知</button>` : "") +
+    `</div><div class="table-responsive"><table class="table align-middle mb-0" aria-label="本次运行诊断">` +
+    `<thead class="table-light"><tr><th scope="col" class="text-nowrap">级别</th><th scope="col">描述</th>` +
+    `<th scope="col">文件位置</th><th scope="col" class="text-nowrap">发现时间</th></tr></thead>` +
+    `<tbody id="projectDiagnosticRows"></tbody></table></div>`;
   const terminal =
     !isNew && (x.running || updating)
       ? `<div class="terminal-toolbar">` +
@@ -1294,15 +1401,24 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew) {
     `<button class="detail-tab ${tab === "config" ? "active" : ""}" onclick="showDetailTab('config')">项目配置` +
     `</button>` +
     `<button class="detail-tab ${tab === "logs" ? "active" : ""}" onclick="showDetailTab('logs')">日志` +
-    `</button>${
+    `</button>${!isNew ? `<button class="detail-tab ${tab === "errors" ? "active" : ""}" onclick="showDetailTab('errors')">ERR管理</button>` : ""}${
       !isNew && (x.running || updating)
         ? `<button class="detail-tab ${tab === "terminal" ? "active" : ""}" onclick="showDetailTab('terminal')">${updating ? "依赖更新终端" : "终端"}</button>`
         : ""
     }</nav>` +
     `<section class="detail-panel ${tab === "info" ? "active" : ""}" data-tab="info">${info}</section>` +
     `<section class="detail-panel ${tab === "config" ? "active" : ""}" data-tab="config">${ProjectForms.render(p, isNew)}</section>` +
-    `<section class="detail-panel ${tab === "logs" ? "active" : ""}" data-tab="logs">${logs}</section>${!isNew && (x.running || updating) ? `<section class="detail-panel ${tab === "terminal" ? "active" : ""}" data-tab="terminal">${terminal}</section>` : ""}`;
+    `<section class="detail-panel ${tab === "logs" ? "active" : ""}" data-tab="logs">${logs}</section>` +
+    (tab === "errors" ? `<section class="detail-panel active" data-tab="errors">${errorPanel}</section>` : "") +
+    (!isNew && (x.running || updating) ? `<section class="detail-panel ${tab === "terminal" ? "active" : ""}" data-tab="terminal">${terminal}</section>` : "");
   renderCurrentPinButton();
+  projectDiagnosticsView = tab === "errors" ? {
+    id: p.id,
+    body: $("#projectDiagnosticRows"),
+    items: diagnostics,
+    signature: JSON.stringify(diagnostics),
+  } : null;
+  if (projectDiagnosticsView) renderProjectDiagnosticRows(projectDiagnosticsView);
   setupProjectOptions();
   if (!isNew && (x.running || updating) && tab === "terminal") setTimeout(() => setupProjectTerminal(p.id, updating ? "dependencies" : "project"), 0);
 }
@@ -1515,7 +1631,7 @@ async function clearLog(kind) {
       method: "POST",
     });
     toast(`${label}已清空`);
-    await details(Number(id), "logs", true);
+    if (currentDetailTab(id) === "logs") await details(Number(id), "logs", true);
   } catch (e) {
     toast(e.message, "error");
   }
@@ -1541,5 +1657,6 @@ if (/^#\/?(?:issues|requirements|bugs)(?:[/?]|$)/.test(location.hash)) {
 window.addEventListener("hashchange", applyRoute);
 window.addEventListener("resize", resizeTerminal);
 setInterval(refresh, 10000);
+setInterval(refreshProjectDiagnostics, 2000);
 setInterval(MemoryMonitor.refresh, 1000);
 setInterval(HomeIssues.refresh, 30000);
