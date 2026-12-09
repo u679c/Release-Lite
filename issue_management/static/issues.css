@@ -773,6 +773,9 @@
 .issue-dashboard-donut.is-empty {
   background: #edf1f7;
 }
+.issue-dashboard-donut.is-clickable {
+  cursor: pointer;
+}
 .issue-dashboard-donut::before { content: ""; position: absolute; inset: 21%; border-radius: 50%; background: #fff; box-shadow: 0 0 5px #dfe7f32b; }
 .issue-dashboard-donut-segment {
   position: absolute;

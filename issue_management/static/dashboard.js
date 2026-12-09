@@ -95,7 +95,7 @@ window.IssueDashboard = (() => {
       `</div>`
     );
   }
-  function bindDonutHover(root) {
+  function bindDonutInteractions(root) {
     root.querySelectorAll(".issue-dashboard-donut-layout").forEach((layout) => {
       const chart = layout.querySelector(".issue-dashboard-donut");
       const segments = Array.from(chart.querySelectorAll(".issue-dashboard-donut-segment"));
@@ -103,6 +103,16 @@ window.IssueDashboard = (() => {
       let hoveredIndex = null;
       let focusedIndex = null;
       let activeIndex = null;
+      // Conic-gradient layers share a box, so hit-test the visible ring by angle.
+      function segmentAt(event) {
+        const bounds = chart.getBoundingClientRect();
+        const x = (event.clientX - bounds.left) / bounds.width - 0.5;
+        const y = (event.clientY - bounds.top) / bounds.height - 0.5;
+        const radius = Math.hypot(x, y);
+        if (radius < 0.29 || radius > 0.5) return null;
+        const position = ((Math.atan2(x, -y) / (2 * Math.PI) + 1) % 1) * 100;
+        return segments.find((item) => position >= Number(item.dataset.donutStart) && position < Number(item.dataset.donutEnd));
+      }
       function update() {
         const index = hoveredIndex ?? focusedIndex;
         if (index === activeIndex) return;
@@ -129,22 +139,20 @@ window.IssueDashboard = (() => {
           update();
         });
       });
-      // Conic-gradient layers share a box, so hit-test the visible ring by angle.
       chart.addEventListener("pointermove", (event) => {
-        const bounds = chart.getBoundingClientRect();
-        const x = (event.clientX - bounds.left) / bounds.width - 0.5;
-        const y = (event.clientY - bounds.top) / bounds.height - 0.5;
-        const radius = Math.hypot(x, y);
-        const position = ((Math.atan2(x, -y) / (2 * Math.PI) + 1) % 1) * 100;
-        const segment = radius >= 0.29 && radius <= 0.5
-          ? segments.find((item) => position >= Number(item.dataset.donutStart) && position < Number(item.dataset.donutEnd))
-          : null;
+        const segment = segmentAt(event);
+        chart.classList.toggle("is-clickable", Boolean(segment));
         hoveredIndex = segment?.dataset.donutIndex ?? null;
         update();
       });
       chart.addEventListener("pointerleave", () => {
+        chart.classList.remove("is-clickable");
         hoveredIndex = null;
         update();
+      });
+      chart.addEventListener("click", (event) => {
+        const segment = segmentAt(event);
+        if (segment) buttons.find((button) => button.dataset.donutIndex === segment.dataset.donutIndex)?.click();
       });
     });
   }
@@ -258,7 +266,7 @@ window.IssueDashboard = (() => {
     }));
     find("#issueBugStatusTitle").textContent = `关注 Bug（${data.bug_total}）`;
     find("#issueDashboardBugStatus").innerHTML = donut(bugEntries, data.bug_total, "关注 Bug");
-    bindDonutHover(root);
+    bindDonutInteractions(root);
     const projectMaximum = Math.max(1, ...data.projects.map((project) => project.total));
     find("#issueDashboardProjects").innerHTML = data.projects.length
       ? data.projects.map((project) => projectRiskRow(project, projectMaximum)).join("")
