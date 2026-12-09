@@ -4,6 +4,7 @@ let projectBatchRunning = false;
 let serverInfo = {};
 let storageSort = "size_desc";
 let storagePage = 1;
+let sidebarMenuClickTimer = null;
 let terminal = null;
 let terminalSocket = null;
 let terminalFitAddon = null;
@@ -78,12 +79,6 @@ function activatePage(page) {
   if (page !== "issues") document.querySelectorAll("[data-issue-kind]").forEach((item) => item.classList.remove("active"));
   document.querySelectorAll(".page-view").forEach((x) => x.classList.toggle("active", x.id === page + "-page"));
   document.querySelectorAll("[data-page]").forEach((x) => x.classList.toggle("active", x.dataset.page === page));
-  if (["tmux", "storage"].includes(page)) {
-    const menu = $("#moreMenu");
-    if (menu) menu.hidden = false;
-    $(".more-menu-toggle")?.classList.add("open");
-    $(".more-menu-toggle")?.setAttribute("aria-expanded", "true");
-  }
   window.scrollTo({
     top: 0,
     behavior: "smooth",
@@ -94,6 +89,7 @@ function activatePage(page) {
   if (page === "overview") HomeIssues.refresh();
 }
 function navigate(route) {
+  clearTimeout(sidebarMenuClickTimer);
   const hash = "#/" + route;
   if (location.hash === hash) applyRoute();
   else location.hash = hash;
@@ -510,23 +506,54 @@ function initializeSidebar() {
     update();
   });
   compactScreen.addEventListener("change", update);
+  bindSidebarSubmenu($("#issueMenuToggle"), "issues");
+  bindSidebarSubmenu($(".more-menu-toggle"));
   update();
 }
-function toggleIssueMenu() {
-  const menu = $("#issueMenu");
+function bindSidebarSubmenu(button, page) {
+  const menu = button && document.getElementById(button.getAttribute("aria-controls"));
   if (!menu) return;
-  menu.hidden = !menu.hidden;
-  $("#issueMenuToggle")?.setAttribute("aria-expanded", String(!menu.hidden));
-  if (!menu.hidden) showPage("issues");
-}
-function toggleMoreMenu() {
-  const menu = $("#moreMenu");
-  if (!menu) return;
-  menu.hidden = !menu.hidden;
-  $(".more-menu-toggle")?.classList.toggle("open", !menu.hidden);
-  $(".more-menu-toggle")?.setAttribute("aria-expanded", String(!menu.hidden));
+  const storageKey = `release-lite-sidebar-submenu-${menu.id}-expanded`;
+  let expanded = true;
+  try {
+    expanded = localStorage.getItem(storageKey) !== "false";
+  } catch {}
+  const render = () => {
+    menu.hidden = !expanded;
+    button.setAttribute("aria-expanded", String(expanded));
+  };
+  const setExpanded = (next) => {
+    expanded = next;
+    render();
+    try {
+      localStorage.setItem(storageKey, String(expanded));
+    } catch {}
+  };
+  render();
+  button.addEventListener("click", (event) => {
+    clearTimeout(sidebarMenuClickTimer);
+    if (event.detail === 0) {
+      if (page) showPage(page);
+      else setExpanded(!expanded);
+    } else if (page && event.detail === 1) {
+      // A pointer double-click emits a click before the dblclick event.
+      sidebarMenuClickTimer = setTimeout(() => showPage(page), 350);
+    }
+  });
+  button.addEventListener("dblclick", (event) => {
+    clearTimeout(sidebarMenuClickTimer);
+    event.preventDefault();
+    setExpanded(!expanded);
+  });
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    clearTimeout(sidebarMenuClickTimer);
+    event.preventDefault();
+    setExpanded(event.key === "ArrowRight");
+  });
 }
 async function applyRoute() {
+  clearTimeout(sidebarMenuClickTimer);
   $("#projectDiagnosticDrawer")?.close();
   const route = location.hash.replace(/^#\/?/, "");
   const queryIndex = route.indexOf("?");

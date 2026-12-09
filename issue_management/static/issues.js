@@ -1452,9 +1452,6 @@ window.IssueManagement = (() => {
     find("#issueRequirementSort").hidden = kind !== "requirements";
     find("#issueSource").hidden = true;
     document.querySelectorAll("[data-issue-kind]").forEach(button => button.classList.toggle("active", button.dataset.issueKind === kind));
-    const menu = document.querySelector("#issueMenu");
-    menu.hidden = false;
-    document.querySelector("#issueMenuToggle").setAttribute("aria-expanded", "true");
     try {
       let preferences = null,
         autoSyncError = "";

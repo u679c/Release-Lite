@@ -36,11 +36,10 @@
           <span id="projectMenuDiagnosticCount" class="diagnostic-count-badge" aria-hidden="true" hidden></span>
         </button>
         <button class="nav-link issue-menu-toggle" id="issueMenuToggle" type="button" data-issue-kind="overview"
-          title="需求与 Bug 管理" aria-label="需求与 Bug 管理" aria-controls="issueMenu" aria-expanded="false"
-          onclick="toggleIssueMenu()"><span class="nav-icon"><i class="bi bi-kanban" aria-hidden="true"></i></span><span
+          title="需求与 Bug 管理" aria-label="需求与 Bug 管理" aria-controls="issueMenu" aria-expanded="true"><span class="nav-icon"><i class="bi bi-kanban" aria-hidden="true"></i></span><span
             class="nav-label">需求与 Bug 管理</span><i class="bi bi-chevron-down more-menu-arrow"
             aria-hidden="true"></i></button>
-        <div id="issueMenu" class="sidebar-submenu" hidden>
+        <div id="issueMenu" class="sidebar-submenu">
           <button class="nav-link" type="button" data-issue-kind="requirements" title="需求管理" aria-label="需求管理"
             onclick="showPage('requirements')"><span class="nav-icon"><i class="bi bi-card-checklist"
                 aria-hidden="true"></i></span><span class="nav-label">需求管理</span></button>
@@ -50,10 +49,10 @@
         </div>
 
         <button class="nav-link more-menu-toggle" type="button" title="更多" aria-label="更多" aria-controls="moreMenu"
-          aria-expanded="false" onclick="toggleMoreMenu()"><span class="nav-icon"><i class="bi bi-three-dots"
+          aria-expanded="true"><span class="nav-icon"><i class="bi bi-three-dots"
               aria-hidden="true"></i></span><span class="nav-label">更多</span><i
             class="bi bi-chevron-down more-menu-arrow" aria-hidden="true"></i></button>
-        <div id="moreMenu" class="sidebar-submenu" hidden>
+        <div id="moreMenu" class="sidebar-submenu">
           <button class="nav-link" data-page="tmux" title="Tmux 管理" aria-label="Tmux 管理"
             onclick="showPage('tmux')"><span class="nav-icon"><i class="bi bi-terminal"
                 aria-hidden="true"></i></span><span class="nav-label">Tmux 管理</span></button>
@@ -170,13 +169,13 @@
   <script src="{{ url_for('issue_management.static', filename='condition-builder.js') }}"></script>
   <script src="{{ url_for('issue_management.static', filename='dashboard.js') }}"></script>
   <script src="{{ url_for('issue_management.static', filename='bug-notifications.js') }}"></script>
-  <script src="{{ url_for('issue_management.static', filename='issues.js', v='bug-menu-count-v1') }}"></script>
+  <script src="{{ url_for('issue_management.static', filename='issues.js', v='sidebar-menu-v1') }}"></script>
   <script src="/static/memory-monitor.js"></script>
   <script src="/static/project-forms.js"></script>
   <script src="/static/home-issues.js"></script>
   <script src="/static/settings.js"></script>
   <script src="/static/project-diagnostic-summary.js?v=2"></script>
-  <script src="/static/app.js?v=project-diagnostics-v11"></script>
+  <script src="/static/app.js?v=sidebar-menu-v2"></script>
 </body>
 
 </html>

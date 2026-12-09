@@ -159,12 +159,16 @@ body {
   display: flex;
   align-items: center;
 }
+.issue-menu-toggle,
+.more-menu-toggle {
+  touch-action: manipulation;
+}
 .more-menu-arrow {
   margin-left: auto;
   font-size: 11px;
   transition: transform 0.16s ease;
 }
-.more-menu-toggle.open .more-menu-arrow,
+.more-menu-toggle[aria-expanded="true"] .more-menu-arrow,
 .issue-menu-toggle[aria-expanded="true"] .more-menu-arrow {
   transform: rotate(180deg);
 }
