@@ -134,7 +134,8 @@ body {
 .sidebar .diagnostic-count-badge {
   margin-left: 2px;
 }
-.sidebar-collapsed .sidebar [data-page="projects"] {
+.sidebar-collapsed .sidebar [data-page="projects"],
+.sidebar-collapsed .sidebar [data-issue-kind="bugs"] {
   position: relative;
 }
 .sidebar-collapsed .sidebar .diagnostic-count-badge {

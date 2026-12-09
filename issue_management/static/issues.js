@@ -9,6 +9,8 @@ window.IssueManagement = (() => {
     requirements: "需求管理",
     bugs: "Bug 管理"
   };
+  const bugMenuCount = document.querySelector("#bugMenuCount");
+  let bugCountScope = "";
   const autoSyncControl = find("#issueAutoSync");
   const notificationControl = find("#issueBugNotifications");
   const bugNotifications = BugNotifications.create(notificationControl, () => {
@@ -425,6 +427,13 @@ window.IssueManagement = (() => {
     filterSyncPending = false;
     syncData(false, true);
   }
+  function currentBugCountScope() {
+    return JSON.stringify([bugStage, filters, conditionFilter]);
+  }
+  function setBugMenuCount(count, scope = "") {
+    bugCountScope = scope;
+    ReleaseLite.setCountBadge(bugMenuCount, count, labels.bugs, "记录");
+  }
   async function load(syncFilters = false) {
     if (syncFilters === true) {
       filterSyncPending = true;
@@ -432,6 +441,8 @@ window.IssueManagement = (() => {
     }
     clearTimeout(poll);
     const current = ++sequence;
+    const countScope = kind === "bugs" ? currentBugCountScope() : "";
+    if (countScope && countScope !== bugCountScope) setBugMenuCount(0);
     const selectionScope = bugSelectionKey();
     if (selectionScope !== bugSelectionScope) selectedBugs.clear();
     bugSelectionScope = selectionScope;
@@ -468,6 +479,7 @@ window.IssueManagement = (() => {
       parameters.set("condition_filter", JSON.stringify(conditionFilter));
       const result = await request("/api/issues/data?" + parameters);
       if (current !== sequence) return;
+      const matchesBugCountScope = countScope && countScope === currentBugCountScope();
       setStatus(result.sync);
       receivedStatus = true;
       if (kind === "overview") overviewParameters = currentOverviewParameters();
@@ -481,6 +493,7 @@ window.IssueManagement = (() => {
           return;
         }
         data = result;
+        if (matchesBugCountScope) setBugMenuCount(result.total, currentBugCountScope());
         if (kind === "requirements") {
           filters.sort_by = result.sort_by;
           filters.sort_order = result.sort_order;
@@ -494,6 +507,7 @@ window.IssueManagement = (() => {
         observeBugNotifications(result);
       } else {
         data = null;
+        if (matchesBugCountScope) setBugMenuCount(0);
         find("#issueContent").hidden = true;
       }
       if (result.sync.syncing || result.sync.submitting) poll = setTimeout(load, 1000);
@@ -1364,6 +1378,7 @@ window.IssueManagement = (() => {
   }
   async function open(nextKind, parameters = new URLSearchParams()) {
     if (!(nextKind in labels)) return;
+    if (nextKind === "bugs") setBugMenuCount(0);
     closeFixPopover();
     fixLastPoll = 0;
     filterSyncPending = false;
@@ -1751,6 +1766,7 @@ window.IssueManagement = (() => {
     "input",
     event => {
     filters.q = event.target.value;
+    if (kind === "bugs" && currentBugCountScope() !== bugCountScope) setBugMenuCount(0);
     selectedBugs.clear();
     renderBugSelection();
     searchSavePending = true;
