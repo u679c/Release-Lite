@@ -856,7 +856,7 @@ function card(p) {
     ? `<button class="icon-button stop-button" title="停止" onclick="act(${p.id},'stop')"><i class="bi bi-stop-circle"></i></button>`
     : `<button class="icon-button start-button" title="${updating ? "依赖更新中，不能启动" : "启动"}" ${updating ? "disabled" : `onclick="act(${p.id},'start')"`}><i class="bi bi-play-circle"></i></button>`;
   return (
-    `<tr class="project-row" onclick="toggleProjectRow(event,${p.id})">` +
+    `<tr class="project-row" onclick="openProjectRow(event,${p.id})">` +
     `<td class="project-select-cell"><input class="form-check-input project-select" type="checkbox" data-project-id="${p.id}" aria-label="选择项目 ${esc(p.name)}" ${selectedProjectIds.has(p.id) ? "checked" : ""} ${projectBatchRunning ? "disabled" : ""} onchange="toggleProjectSelection(${p.id},this.checked)"></td>` +
     `<td>` +
     `<div class="project-name">${esc(p.name)}${projectDiagnosticCountBadge(p.diagnostic_error_count)}</div>` +
@@ -919,9 +919,9 @@ function toggleProjectSelection(id, checked) {
   else selectedProjectIds.delete(id);
   updateProjectSelection();
 }
-function toggleProjectRow(event, id) {
+function openProjectRow(event, id) {
   if (event.target.closest("button, a, input, select, textarea, label, .row-actions")) return;
-  toggleProjectSelection(id, !selectedProjectIds.has(id));
+  if (!window.getSelection()?.toString()) details(id);
 }
 function toggleAllProjects(checked) {
   if (projectBatchRunning) return;
