@@ -1762,9 +1762,10 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
     ? { route: `detail/${p.id}/${tab}${subproject ? `?subproject=${encodeURIComponent(subproject)}` : ""}`, label: `${p.name}-${detailTabLabels[tab]}` }
     : null;
   $("#details").innerHTML =
-    `<div class="detail-topline">` +
-    `<div>` +
-    `<b>${esc(p.name || "新建项目")}</b>${!isNew ? `<span id="projectDetailStatus" role="status">${status(p)}</span>` : ""}</div>${!isNew ? `<div class="detail-topline-actions"><span id="detailPinButton"></span><span id="projectDetailStartStop">${projectDetailStartStop(p)}</span>${topRefresh}${topDeploy}</div>` : ""}</div>` +
+    (!isNew ? `<div class="detail-topline">
+      <div><b>${esc(p.name)}</b><span id="projectDetailStatus" role="status">${status(p)}</span></div>
+      <div class="detail-topline-actions"><span id="detailPinButton"></span><span id="projectDetailStartStop">${projectDetailStartStop(p)}</span>${topRefresh}${topDeploy}</div>
+    </div>` : "") +
     `<nav class="detail-tabs">` +
     `<button class="detail-tab ${tab === "info" ? "active" : ""}" onclick="showDetailTab('info')">项目信息` +
     `</button>` +
