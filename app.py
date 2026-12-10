@@ -1535,4 +1535,4 @@ def init():
 init()
 if __name__ == "__main__":
     threading.Thread(target=monitor, daemon=True).start()
-    socketio.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 22993)), debug=False)
+    socketio.run(app, host="::", port=int(os.environ.get("PORT", 22993)), debug=False)
