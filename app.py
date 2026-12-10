@@ -52,9 +52,9 @@ runtime_diagnostic_snapshots = {}
 runtime_diagnostic_snapshots_guard = threading.Lock()
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS projects (
- id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, root_path TEXT NOT NULL,
+PROJECTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS {table} (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, root_path TEXT NOT NULL,
  branch TEXT NOT NULL DEFAULT 'main', is_git INTEGER NOT NULL DEFAULT 1, start_command TEXT NOT NULL, stop_command TEXT DEFAULT '',
  pre_deploy_hook TEXT DEFAULT '', post_deploy_hook TEXT DEFAULT '', env_vars TEXT DEFAULT '',
  auto_deploy INTEGER NOT NULL DEFAULT 0, auto_restart INTEGER NOT NULL DEFAULT 0,
@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS projects (
  requirements_file TEXT DEFAULT 'requirements.txt', auto_install_dependencies INTEGER NOT NULL DEFAULT 1, node_version TEXT DEFAULT '', node_dependency_command TEXT DEFAULT '',
  webhook_secret TEXT NOT NULL, git_webhook_secret TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+"""
+SCHEMA = PROJECTS_SCHEMA.format(table="projects") + """
 CREATE TABLE IF NOT EXISTS requirement_project_bindings (
  requirement_project TEXT PRIMARY KEY, project_id INTEGER NOT NULL, subproject TEXT NOT NULL DEFAULT '',
  FOREIGN KEY(project_id) REFERENCES projects(id)
@@ -898,6 +900,14 @@ def action(project_id, action):
         return jsonify(error=str(e)), 400
 
 
+@app.get("/api/projects/<int:project_id>/dependency-update")
+def dependency_update_status(project_id):
+    project = project_or_404(project_id)
+    if dependency_update_running(project_id):
+        return jsonify(dependency_updating=True)
+    return jsonify(dependency_updating=False, process=process_info(project))
+
+
 @app.get("/api/projects/<int:project_id>/scripts")
 def scripts(project_id):
     return jsonify(discover_scripts(project_or_404(project_id)["root_path"]))
@@ -1163,7 +1173,8 @@ def launch_project_terminal(project, root, env, logfile, command):
     # 新建 tmux 会话会立刻执行命令；若稍后才 pipe-pane，快速启动/退出的
     # 命令输出会完全错过。先让 pane 等待，再连接日志管道并显式放行。
     channel = f"release-lite-project-{project['id']}-{uuid.uuid4().hex}"
-    shell_command = f"tmux wait-for {shlex.quote(channel)}; {exports}exec {command}"
+    # 由 pane 的 Shell 执行整段命令，保留管道、条件和顺序执行的语义。
+    shell_command = f"tmux wait-for {shlex.quote(channel)}; {exports}{command}"
     subprocess.run(
         ["tmux", "new-session", "-d", "-s", name, "-c", str(root), shell, "-lc", shell_command],
         check=True,
@@ -1461,9 +1472,40 @@ def terminal_disconnect():
     close_terminal_connection(request.sid)
 
 
+def migrate_project_names(connection):
+    unique_name = connection.execute(
+        """SELECT 1 FROM pragma_index_list('projects') AS idx
+           WHERE idx.origin='u'
+             AND (SELECT group_concat(name) FROM pragma_index_info(idx.name))='name'"""
+    ).fetchone()
+    if not unique_name:
+        return
+
+    sequence = connection.execute("SELECT seq FROM sqlite_sequence WHERE name='projects'").fetchone()
+    connection.execute(PROJECTS_SCHEMA.format(table="projects_without_unique_name"))
+    columns = ",".join(
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(projects_without_unique_name)")
+    )
+    connection.execute(
+        f"INSERT INTO projects_without_unique_name ({columns}) SELECT {columns} FROM projects"
+    )
+    connection.execute("DROP TABLE projects")
+    connection.execute("ALTER TABLE projects_without_unique_name RENAME TO projects")
+    if sequence is not None:
+        # 保留历史最大 ID，避免新项目复用已删除项目的 ID。
+        connection.execute("DELETE FROM sqlite_sequence WHERE name='projects'")
+        connection.execute(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('projects', ?)", (sequence["seq"],)
+        )
+
+
 def init():
     with closing(db()) as c:
         c.executescript(SCHEMA)
+        # 重建项目表期间保留按项目 ID 关联的记录。
+        c.execute("PRAGMA foreign_keys = OFF")
+        c.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in c.execute("PRAGMA table_info(projects)")}
         migrations = {
             "is_git": "ALTER TABLE projects ADD COLUMN is_git INTEGER NOT NULL DEFAULT 1",
@@ -1480,6 +1522,7 @@ def init():
         for column, statement in migrations.items():
             if column not in columns:
                 c.execute(statement)
+        migrate_project_names(c)
         binding_columns = {row[1] for row in c.execute("PRAGMA table_info(requirement_project_bindings)")}
         if "subproject" not in binding_columns:
             c.execute("ALTER TABLE requirement_project_bindings ADD COLUMN subproject TEXT NOT NULL DEFAULT ''")

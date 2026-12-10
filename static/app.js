@@ -9,6 +9,7 @@ let terminal = null;
 let terminalSocket = null;
 let terminalFitAddon = null;
 let terminalConnectionReady = false;
+let dependencyStatusTimer = null;
 let terminalFontSize = Number(localStorage.getItem("release-lite-terminal-font-size")) || 17;
 let terminalColumns = null;
 let terminalRows = null;
@@ -1157,9 +1158,34 @@ async function deleteSelectedStorageLogs() {
   }
 }
 function setupProjectTerminal(projectId, sessionType = "project") {
+  if (currentDetailTab(projectId) !== "terminal") return;
   if (!terminal) openTerminal(projectId, sessionType);
+  if (sessionType === "dependencies") watchDependencyUpdate(projectId, $("#terminalScreen"));
+}
+async function watchDependencyUpdate(projectId, screen) {
+  const isCurrentTerminal = () => screen?.isConnected && currentDetailTab(projectId) === "terminal";
+  if (!isCurrentTerminal()) return;
+  try {
+    const result = await api(`/api/projects/${projectId}/dependency-update`);
+    if (!isCurrentTerminal()) return;
+    if (!result.dependency_updating) {
+      const project = projectList.find((item) => item.id === projectId);
+      if (project) {
+        Object.assign(project, result);
+        $("#projectDetailStatus").innerHTML = status(project);
+        $("#projectDetailStartStop").innerHTML = projectDetailStartStop(project);
+        renderProjects();
+      }
+      return;
+    }
+  } catch (e) {
+    console.error(e);
+  }
+  if (isCurrentTerminal()) dependencyStatusTimer = setTimeout(() => watchDependencyUpdate(projectId, screen), 1000);
 }
 function closeTerminal() {
+  clearTimeout(dependencyStatusTimer);
+  dependencyStatusTimer = null;
   if (terminalSocket) terminalSocket.disconnect();
   terminalSocket = null;
   terminalConnectionReady = false;
@@ -1310,7 +1336,11 @@ function openTerminal(projectId, sessionType = "project") {
     terminal.write(`\r\n\x1b[31m${data.message}\x1b[0m\r\n`);
     toast(data.message, "error");
   });
-  terminalSocket.on("terminal_closed", () => terminal.write("\r\n\x1b[33m连接已断开，会话仍在后台运行。\x1b[0m\r\n"));
+  terminalSocket.on("terminal_closed", () => {
+    terminalConnectionReady = false;
+    const message = sessionType === "dependencies" ? "依赖更新终端连接已断开。" : "连接已断开，会话仍在后台运行。";
+    terminal.write(`\r\n\x1b[33m${message}\x1b[0m\r\n`);
+  });
   terminal.onData((data) =>
     terminalSocket?.emit("terminal_input", {
       data,
@@ -1419,6 +1449,14 @@ function openEditor(id, fromRoute = false) {
     true,
   );
   activatePage("detail");
+}
+function projectDetailStartStop(project) {
+  if (project.dependency_updating) {
+    return `<button class="icon-button start-button" title="依赖更新中，不能启动" aria-label="依赖更新中，不能启动" disabled><i class="bi bi-play-circle"></i></button>`;
+  }
+  return project.process?.running
+    ? `<button class="icon-button stop-button" title="停止" aria-label="停止" onclick="act(${project.id},'stop')"><i class="bi bi-stop-circle"></i></button>`
+    : `<button class="icon-button start-button" title="启动" aria-label="启动" onclick="act(${project.id},'start')"><i class="bi bi-play-circle"></i></button>`;
 }
 function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = [], diagnosticRootPath = p.root_path) {
   closeTerminal();
@@ -1551,13 +1589,6 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
         `</div>` +
         `</section>`
       : "";
-  const topStartStop = !isNew
-    ? updating
-      ? `<button class="icon-button start-button" title="依赖更新中，不能启动" aria-label="依赖更新中，不能启动" disabled><i class="bi bi-play-circle"></i></button>`
-      : x.running
-        ? `<button class="icon-button stop-button" title="停止" aria-label="停止" onclick="act(${p.id},'stop')"><i class="bi bi-stop-circle"></i></button>`
-        : `<button class="icon-button start-button" title="启动" aria-label="启动" onclick="act(${p.id},'start')"><i class="bi bi-play-circle"></i></button>`
-    : "";
   const topRefresh = !isNew ? `<button class="btn btn-outline-secondary btn-sm" onclick="refreshProjectDetail(${p.id})">刷新</button>` : "";
   const topDeploy = !isNew && p.is_git ? `<button class="btn btn-primary btn-sm" onclick="act(${p.id},'deploy')">更新代码</button>` : "";
   const subproject = currentDetailSubproject(p.id);
@@ -1567,7 +1598,7 @@ function renderDetail(p, tab, runtime, deps, logSummary, isNew, diagnostics = []
   $("#details").innerHTML =
     `<div class="detail-topline">` +
     `<div>` +
-    `<b>${esc(p.name || "新建项目")}</b>${!isNew ? status(p) : ""}</div>${!isNew ? `<div class="detail-topline-actions"><span id="detailPinButton"></span>${topStartStop}${topRefresh}${topDeploy}</div>` : ""}</div>` +
+    `<b>${esc(p.name || "新建项目")}</b>${!isNew ? `<span id="projectDetailStatus" role="status">${status(p)}</span>` : ""}</div>${!isNew ? `<div class="detail-topline-actions"><span id="detailPinButton"></span><span id="projectDetailStartStop">${projectDetailStartStop(p)}</span>${topRefresh}${topDeploy}</div>` : ""}</div>` +
     `<nav class="detail-tabs">` +
     `<button class="detail-tab ${tab === "info" ? "active" : ""}" onclick="showDetailTab('info')">项目信息` +
     `</button>` +
