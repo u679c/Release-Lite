@@ -6,35 +6,34 @@ import json
 import logging
 import os
 import re
-import subprocess
 import tempfile
 import threading
 import time
 import uuid
 from calendar import monthrange
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
-from zoneinfo import ZoneInfo
 
+from .cache import PARTITIONS, empty_snapshot, load_snapshot, with_bug_associations
+from .cli import SyncError, run_cli
 from .conditions import is_high_priority, matches_conditions, normalize_conditions
 from .dashboard import DASHBOARD_SCOPES, calendar_date, matches_dashboard, summarize, week_bounds
 from .hierarchy import requirement_groups
 from .home import home_summary
-from .preferences import requirement_sort
+from .preferences import DEFAULT_AUTO_SYNC_INTERVAL_MINUTES, DEFAULT_SYNC_RANGE_MONTHS, SHANGHAI, requirement_sort
 from .priorities import REQUIREMENT_PRIORITIES, RequirementPriorityStore
 from .storage import write_json
+from .task_scheduler import BUSINESS, CONFIRMATION, SYNC, QueueFull, TaskScheduler
 
 
 BASE_TOKEN = "F43vbWYH5aXpvtsUtaFcJ3Ecnle"
 SOURCE_URL = "https://yuntikeji.feishu.cn/wiki/A0SmwJ6j8ixj9Fkg39YcFeJlnyg"
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 EMPTY = "__empty__"
 PAGE_SIZE = 30
 VERSION_PAGE_SIZE = 10
-SNAPSHOT_SCHEMA = 8
 RELEASE_CALENDAR_SCHEMA = 1
 logger = logging.getLogger(__name__)
 PARENT_FIELDS = {
@@ -144,12 +143,6 @@ TABLES = {
 }
 
 
-class SyncError(RuntimeError):
-    def __init__(self, message, *, uncertain=False):
-        super().__init__(message)
-        self.uncertain = uncertain
-
-
 class IssueBusyError(RuntimeError):
     pass
 
@@ -182,9 +175,9 @@ def version_sort_key(name):
     )
 
 
-def parse_date_range(filters):
+def parse_date_range(filters, months=DEFAULT_SYNC_RANGE_MONTHS):
     today = datetime.now(SHANGHAI).date()
-    year, month = divmod(today.year * 12 + today.month - 1 - 2, 12)
+    year, month = divmod(today.year * 12 + today.month - 1 - months, 12)
     month += 1
     default_start = today.replace(
         year=year, month=month, day=min(today.day, monthrange(year, month)[1])
@@ -216,26 +209,63 @@ def parse_dashboard_filters(filters):
 
 
 class IssueService:
-    def __init__(self, cache_dir):
+    _run = staticmethod(run_cli)
+
+    def __init__(self, cache_dir, on_snapshot_changed=None, on_bug_snapshot_changed=None, task_history=None):
         self.cache_dir = Path(cache_dir)
+        self.on_snapshot_changed = on_snapshot_changed
+        self.on_bug_snapshot_changed = on_bug_snapshot_changed
         self.requirement_priorities = RequirementPriorityStore(
             self.cache_dir, REQUIREMENT_PRIORITIES
         )
         self.lock = threading.Lock()
         self.attachment_locks = {}
-        self.snapshot = None
+        self.snapshot = empty_snapshot()
         self.snapshot_revision = None
         self.operation_guard = None
         self.syncing = False
         self.submitting = False
         self.progress = ""
-        self.sync_attempts = {}
+        self.preferences = None
+        self.scheduler = TaskScheduler(task_history)
+        self.sync_round = None
+        self.pending_sync = None
+        self.sync_error = ""
+        self.last_sync_started = None
+        self.migrate_on_start = False
+        self.business_tasks = {}
+        self.pending_confirmations = []
+        self.pending_refresh = {}
+        self.confirmation_queued = False
         self.scheduled_fixes = None
         self._refresh_snapshot()
 
     @staticmethod
     def _file_revision(stat):
         return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    @staticmethod
+    def _revision_token(revision):
+        return "-".join(map(str, revision)) if revision else ""
+
+    def snapshot_version(self):
+        try:
+            return self._revision_token(self._file_revision((self.cache_dir / "snapshot.json").stat()))
+        except OSError:
+            return ""
+
+    def bug_sync_status(self):
+        with self.lock:
+            self._refresh_snapshot()
+            metadata = self.snapshot["table_sync"].get("bugs", {})
+            return {key: metadata.get(key) for key in ("sync_id", "automatic")}
+
+    def _notify_snapshot_changed(self, revision):
+        if revision and self.on_snapshot_changed:
+            try:
+                self.on_snapshot_changed(revision)
+            except Exception:
+                logger.exception("Unable to broadcast issue snapshot change")
 
     def _refresh_snapshot(self):
         # The snapshot is atomically replaced, including by a second server process.
@@ -248,35 +278,11 @@ class IssueService:
                 cached = json.load(source)
             if not isinstance(cached, dict):
                 return
-            if cached.get("schema") == 7 and isinstance(cached.get("date_range"), dict):
-                cached = {
-                    **cached,
-                    "schema": SNAPSHOT_SCHEMA,
-                    "table_sync": {
-                        kind: {
-                            key: cached.get(key)
-                            for key in ("date_range", "timestamp", "updated_at", "context_complete")
-                        }
-                        for kind in ("requirements", "bugs")
-                    },
-                }
-            if (
-                cached.get("schema") == SNAPSHOT_SCHEMA
-                and isinstance(cached.get("table_sync"), dict)
-                and all(
-                    isinstance(cached.get(k), list)
-                    for k in ("requirements", "bugs", "requirement_context")
-                )
-            ):
-                if any(
-                    "discussion" not in row
-                    for row in cached["requirements"] + cached["requirement_context"]
-                ):
-                    metadata = cached["table_sync"].get("requirements")
-                    if metadata:
-                        metadata["timestamp"] = 0
-                self.snapshot = cached
+            snapshot = load_snapshot(cached)
+            if snapshot is not None:
+                self.snapshot = snapshot
                 self.snapshot_revision = revision
+                self.migrate_on_start = cached.get("schema") in (7, 8)
         except (OSError, ValueError, TypeError):
             pass
 
@@ -297,61 +303,46 @@ class IssueService:
             raise
         return guard
 
-    def _start_operation(self):
-        if self.syncing or self.submitting:
-            return False
-        self.operation_guard = self._try_file_lock("issue-operation.lock")
-        if self.operation_guard is None:
-            return False
-        self._refresh_snapshot()
-        return True
-
-    def _finish_operation(self):
-        self.operation_guard.close()
-        self.operation_guard = None
-
-    def _start_submission(self, busy_message):
+    def _start_submission(self):
         with self.lock:
-            if not self._start_operation():
-                raise IssueBusyError(busy_message)
             self.submitting = True
 
     def _finish_submission(self):
         with self.lock:
             self.submitting = False
-            self._finish_operation()
 
     def start_auto_sync(self, preferences):
-        threading.Thread(
-            target=self._auto_sync, args=(preferences,), daemon=True, name="issue-auto-sync"
-        ).start()
+        self.preferences = preferences
+        self.operation_guard = self._try_file_lock("issue-operation.lock")
+        if self.operation_guard is None:
+            logger.warning("Issue task scheduler lock is already held")
+            return
+        self.scheduler.start()
+        threading.Thread(target=self._auto_sync, daemon=True, name="issue-auto-sync").start()
 
-    def _auto_sync(self, preferences):
+    def _configuration(self):
+        if self.preferences is None:
+            return {"range_months": DEFAULT_SYNC_RANGE_MONTHS, "auto_sync": False, "interval_minutes": DEFAULT_AUTO_SYNC_INTERVAL_MINUTES}
+        return self.preferences.auto_sync_configuration()
+
+    def _auto_sync(self):
         while True:
             try:
-                leader = self._try_file_lock("issue-auto-sync.lock")
-                if leader is not None:
-                    with leader:
-                        self._run_auto_sync(preferences)
+                configuration = self._configuration()
+                with self.lock:
+                    last_started = self.last_sync_started
+                if self.migrate_on_start:
+                    self.start_sync()
+                    self.migrate_on_start = False
+                elif configuration["auto_sync"] and (
+                    last_started is None or time.monotonic() - last_started >= configuration["interval_minutes"] * 60
+                ):
+                    self.start_sync(automatic=True)
+                self._queue_confirmation()
+            except IssueBusyError:
+                pass
             except Exception:
                 logger.exception("Issue auto-sync scheduler failed")
-            time.sleep(5)
-
-    def _run_auto_sync(self, preferences):
-        last_started = {}
-        while True:
-            settings = preferences.access("requirements")
-            enabled = settings["auto_sync_states"]
-            interval = settings["auto_sync_interval_minutes"] * 60
-            for kind in sorted(("bugs", "requirements"), key=lambda kind: last_started.get(kind, 0)):
-                now = time.monotonic()
-                previous = last_started.get(kind)
-                if not enabled[kind] or (previous is not None and now - previous < interval):
-                    continue
-                include_family = settings["filters"].get("include_family") == "1"
-                if self.start_sync(parse_date_range({}), include_family, kind, automatic=True):
-                    last_started[kind] = now
-                    break
             time.sleep(5)
 
     @staticmethod
@@ -363,223 +354,337 @@ class IssueService:
             and cached["created_to"] >= date_range["created_to"]
         )
 
-    def _snapshot_choices(self, kind):
-        manual = self.snapshot or {}
-        automatic = manual.get("automatic", {})
-        return sorted(
-            (manual, automatic),
-            key=lambda snapshot: snapshot.get("table_sync", {}).get(kind, {}).get("timestamp") or 0,
-            reverse=True,
-        )
-
-    def _snapshot_for_range(self, date_range, include_requirement_context):
-        def select(kind):
-            fallback = None
-            choices = self._snapshot_choices(kind)
-            for snapshot in choices:
-                metadata = snapshot.get("table_sync", {}).get(kind, {})
-                if self._covers(metadata, date_range) and (
-                    kind == "bugs" or not include_requirement_context or metadata.get("context_complete")
-                ):
-                    return snapshot
-                cached = metadata.get("date_range")
-                if fallback is None and cached and (
-                    cached["created_from"] <= date_range["created_to"]
-                    and date_range["created_from"] <= cached["created_to"]
-                ):
-                    fallback = snapshot
-            return fallback if fallback is not None else choices[0]
-
-        selected = {kind: select(kind) for kind in ("requirements", "bugs")}
-        requirements = selected["requirements"]
-        release_calendar = self._snapshot_choices("requirements")[0]
-        return {
-            "requirements": requirements.get("requirements", []),
-            "requirement_context": requirements.get("requirement_context", []),
-            "bugs": selected["bugs"].get("bugs", []),
-            "release_requirements": release_calendar.get("release_requirements", []),
-            "release_week_start": release_calendar.get("release_week_start"),
-            "release_calendar_schema": release_calendar.get("release_calendar_schema"),
-            "table_sync": {
-                kind: snapshot.get("table_sync", {}).get(kind, {})
-                for kind, snapshot in selected.items()
-            },
-        }
-
-    def status(self, date_range, include_requirement_context=False, kind="overview"):
-        with self.lock:
-            self._refresh_snapshot()
-            snapshot = self._snapshot_for_range(date_range, include_requirement_context)
-            return self._status(snapshot, date_range, include_requirement_context, kind)
-
-    def _status(self, snapshot, date_range, include_requirement_context, kind):
+    def _status(self, snapshot, date_range, include_requirement_context, kind, configuration):
         metadata = snapshot["table_sync"]
         targets = self._sync_targets(kind)
-        ready = all(self._covers(metadata[target], date_range) for target in targets)
+        ready = all(self._covers(metadata.get(target, {}), date_range) for target in targets)
         if include_requirement_context:
             ready = ready and bool(metadata.get("requirements", {}).get("context_complete"))
-        attempt = max(
-            (
-                attempt for (scope, automatic), attempt in self.sync_attempts.items()
-                if scope in (kind, "overview") or kind == "overview"
-                if (self._covers(attempt, date_range) if automatic else attempt["date_range"] == date_range)
-            ),
-            key=lambda attempt: attempt["at"],
-            default={},
-        )
         stamps = [metadata.get(target, {}).get("updated_at") for target in targets]
-        last_success = min(metadata[target].get("timestamp") or 0 for target in targets)
-        remote_busy = False
-        if not (self.syncing or self.submitting):
-            guard = self._try_file_lock("issue-operation.lock")
-            remote_busy = guard is None
-            if guard is not None:
-                guard.close()
+        allowed = parse_date_range({}, configuration["range_months"])
         return {
             "ready": ready,
-            "syncing": self.syncing or remote_busy,
+            "syncing": self.syncing,
             "submitting": self.submitting,
-            "error": attempt.get("error", "") if attempt.get("at", 0) > last_success else "",
-            "progress": "正在同步或更新数据…" if remote_busy else self.progress,
+            "error": self.sync_error,
+            "progress": self.progress,
             "updated_at": min(stamps) if ready and all(stamps) else None,
             "date_range": date_range,
-            "revision": "-".join(map(str, self.snapshot_revision)) if self.snapshot_revision else "",
+            "outside_sync_range": not self._covers({"date_range": allowed}, date_range),
+            "auto_sync": configuration["auto_sync"],
+            "revision": self._revision_token(self.snapshot_revision),
         }
 
-    def start_sync(
-        self, date_range, include_requirement_context=False, kind="overview", *, automatic=False
-    ):
-        with self.lock:
-            if not self._start_operation():
-                return
-            snapshot = self._snapshot_for_range(date_range, False)
-            metadata = snapshot["table_sync"]
-            targets = self._sync_targets(kind)
-            requirement_meta = metadata.get("requirements", {})
-            has_context = self._covers(requirement_meta, date_range) and requirement_meta.get(
-                "context_complete"
-            )
-            include_requirement_context = "requirements" in targets and (
-                include_requirement_context or bool(has_context)
-            )
-            self.syncing = True
-            self.sync_attempts[kind, automatic] = {
-                "at": time.time(),
-                "date_range": dict(date_range),
-                "context": include_requirement_context,
-                "error": "",
-            }
-            self.progress = "同步中…"
-            sync_id = uuid.uuid4().hex
+    def _enqueue(self, priority, name, action):
+        if self.operation_guard is None:
+            raise IssueBusyError("数据处理中，请稍后重试")
         try:
-            threading.Thread(
-                target=self._sync,
-                args=(dict(date_range), include_requirement_context, kind, sync_id, automatic),
-                daemon=True,
-                name="issue-sync",
-            ).start()
-        except RuntimeError:
-            with self.lock:
-                self.syncing = False
-                self._finish_operation()
-            raise
-        return sync_id
+            return self.scheduler.submit(priority, name, action)
+        except QueueFull as exc:
+            raise IssueBusyError(str(exc)) from exc
 
-    def _invalidate_snapshot(self, kind):
-        # Called while holding self.lock after an uncertain remote update.
-        if self.snapshot is not None:
-            def invalidate(snapshot):
-                return {
-                    **snapshot,
-                    "table_sync": {
-                        target: {**value, "timestamp": 0} if target == kind else value
-                        for target, value in snapshot.get("table_sync", {}).items()
-                    },
-                }
+    def start_sync(self, *, automatic=False):
+        with self.lock:
+            months = self._configuration()["range_months"]
+            if self.sync_round is not None:
+                if self.sync_round["months"] == months:
+                    self.pending_sync = None
+                    return self.sync_round["id"]
+                if self.sync_round["started"] is None:
+                    self.sync_round.update(months=months, automatic=automatic)
+                    return self.sync_round["id"]
+                if self.pending_sync is None or self.pending_sync["months"] != months:
+                    self.pending_sync = self._new_sync_round(months, automatic)
+                return self.pending_sync["id"]
+            current = self._new_sync_round(months, automatic)
+            self._start_round(current)
+            return current["id"]
 
-            self.snapshot = invalidate(self.snapshot)
-            if "automatic" in self.snapshot:
-                self.snapshot["automatic"] = invalidate(self.snapshot["automatic"])
-        for scope in (kind, "overview"):
-            self.sync_attempts.pop((scope, False), None)
-            self.sync_attempts.pop((scope, True), None)
+    @staticmethod
+    def _new_sync_round(months, automatic):
+        return {
+            "id": uuid.uuid4().hex, "months": months, "automatic": automatic,
+            "errors": [], "started": None,
+        }
+
+    def _start_round(self, current):
+        self._enqueue(SYNC, "sync-requirements", lambda: self._sync_partition(current, 0))
+        self.sync_round = current
+        self.syncing = True
+        self.sync_error = ""
+        self.progress = "同步中…"
 
     def _cached_records(self, kind):
         self._refresh_snapshot()
-        records = {}
-        for snapshot in self._snapshot_choices(kind):
-            rows = snapshot.get(kind, [])
-            if kind == "requirements":
-                rows = rows + snapshot.get("requirement_context", [])
-            for row in rows:
-                records.setdefault(row["id"], row)
-        return records
+        snapshot = self.snapshot
+        rows = snapshot[kind]
+        if kind == "requirements":
+            rows = rows + snapshot["requirement_context"]
+        return {row["id"]: row for row in rows}
 
-    def _run(self, arguments, cwd, domain="base", identity="user"):
-        operation = (
-            "处理群链接"
-            if domain == "api" or arguments[:2] == ["chats", "link"]
-            else "建群"
-            if arguments[0] == "+chat-create"
-            else "邀请群成员"
-            if arguments[0] == "chat.members"
-            else "更新"
-            if arguments[0] == "+record-batch-update"
-            else "下载附件"
-            if arguments[0] == "+record-download-attachment"
-            else "读取"
-        )
-        executable = os.environ.get("RELEASE_LITE_LARK_CLI", "lark-cli")
-        env = {
-            **os.environ,
-            "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
-            "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1",
-        }
-        try:
-            result = subprocess.run(
-                [executable, domain, *arguments, "--as", identity],
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=90,
-                env=env,
+    def submit_business(self, name, action):
+        task_id = uuid.uuid4().hex
+        result = Future()
+
+        state = {"state": "queued"}
+
+        def execute():
+            with self.lock:
+                state["state"] = "running"
+            try:
+                value = action()
+                if isinstance(value, Future):
+                    with self.lock:
+                        state["state"] = "confirming"
+                    value.add_done_callback(finish)
+                else:
+                    result.set_result(value)
+            except Exception as exc:
+                if not isinstance(exc, (IssueBusyError, SyncError, ValueError)):
+                    logger.warning("Issue business %s failed (%s)", name, type(exc).__name__)
+                    exc = SyncError("操作结果暂未确认，请刷新后检查")
+                result.set_exception(exc)
+                logger.info("Issue business %s failed (%s)", name, type(exc).__name__)
+            return result
+
+        def finish(future):
+            try:
+                result.set_result(future.result())
+            except Exception as exc:
+                result.set_exception(exc)
+
+        with self.lock:
+            # Keep completed responses long enough for clients to reconnect and poll.
+            now = time.monotonic()
+            self.business_tasks = {
+                key: entry for key, entry in self.business_tasks.items()
+                if not entry[1].done() or now - entry[0] < 3600
+            }
+            if len(self.business_tasks) >= 1000:
+                completed = next((key for key, entry in self.business_tasks.items() if entry[1].done()), None)
+                if completed is None:
+                    raise IssueBusyError("数据处理中，请稍后重试")
+                del self.business_tasks[completed]
+            self._enqueue(BUSINESS, name, execute)
+            self.business_tasks[task_id] = (now, result, state)
+        return task_id, result
+
+    def business_result(self, task_id):
+        with self.lock:
+            entry = self.business_tasks.get(task_id)
+            return (entry[1], entry[2]["state"]) if entry is not None else (None, None)
+
+    def _queue_confirmation(self):
+        with self.lock:
+            if self.confirmation_queued:
+                return
+            now = time.monotonic()
+            has_confirmation = any(pending["retry_at"] <= now for pending in self.pending_confirmations)
+            if not has_confirmation and not any(due <= now for due in self.pending_refresh.values()):
+                return
+            self._enqueue(CONFIRMATION, "confirm-issues", self._confirm_writes)
+            self.confirmation_queued = True
+
+    def _read_statuses(self, kind, record_ids, directory, prefix):
+        statuses = {}
+        for offset in range(0, len(record_ids), 50):
+            rows = self._read_table(
+                kind, directory, None, record_ids=record_ids[offset : offset + 50],
+                artifact_prefix=f"{prefix}-{offset}-", field_names=("status",),
             )
-        except FileNotFoundError as exc:
-            raise SyncError(
-                "飞书连接未配置，请联系管理员"
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise SyncError(f"飞书{operation}超时，请稍后重试。", uncertain=True) from exc
+            statuses.update({row["id"]: text(row.get("status")) for row in rows})
+        return statuses
+
+    def _settle_confirmations(self, kind, statuses, *, cache_warning=None):
+        for pending in self.pending_confirmations[:]:
+            if pending["kind"] != kind:
+                continue
+            matching = {record_id for record_id in pending["remaining"]
+                        if statuses.get(record_id) == pending["status"]}
+            if matching:
+                warning = cache_warning
+                if warning is None:
+                    warning = self._cache_record_fields(
+                        kind, matching, {"status": pending["status"]},
+                        "飞书已更新，页面缓存待刷新",
+                    )
+                    with self.lock:
+                        for record_id in matching:
+                            self.pending_refresh[kind, record_id] = time.monotonic()
+                pending["warning"] = pending["warning"] or warning
+                pending["remaining"].difference_update(matching)
+            if not pending["remaining"]:
+                with self.lock:
+                    self.pending_confirmations.remove(pending)
+                pending["complete"](pending["warning"])
+
+    def _confirm_writes(self):
         try:
-            payload = json.loads(result.stdout if result.returncode == 0 else result.stderr)
-        except ValueError as exc:
-            raise SyncError(
-                "飞书响应异常，请检查连接与登录状态", uncertain=True
-            ) from exc
-        if result.returncode != 0 or payload.get("ok") is False:
-            error = payload.get("error") or {}
-            if error.get("type") == "authorization" or error.get("missing_scopes"):
-                if arguments[:2] == ["chats", "link"]:
-                    raise SyncError("无法获取入群链接，请检查飞书登录状态与群分享权限")
-                if domain == "api":
-                    raise SyncError(
-                        "群操作权限不足，请检查飞书登录状态与对应接口权限"
-                    )
-                if domain == "im":
-                    if arguments[0] == "chat.members":
-                        raise SyncError(
-                            "无法邀请群成员，请检查飞书登录状态与邀请权限"
+            unconfirmed = self._confirm_status_updates()
+            refresh_failed = self._refresh_pending_records()
+            return {"unconfirmed": unconfirmed, "warning": refresh_failed}
+        finally:
+            with self.lock:
+                self.confirmation_queued = False
+
+    def _confirm_status_updates(self):
+        started = time.monotonic()
+        due = [pending for pending in self.pending_confirmations if pending["retry_at"] <= started]
+        if not due:
+            return
+        reads = 0
+        with tempfile.TemporaryDirectory(prefix="release-lite-confirm-") as directory:
+            for attempt in range(3):
+                batches = {}
+                for pending in due:
+                    if pending["remaining"]:
+                        batches.setdefault(pending["kind"], set()).update(pending["remaining"])
+                if not batches:
+                    break
+                for kind, record_ids in batches.items():
+                    ids = sorted(record_ids)
+                    for offset in range(0, len(ids), 50):
+                        batch = ids[offset : offset + 50]
+                        reads += 1
+                        try:
+                            rows = self._read_table(
+                                kind, directory, None, record_ids=batch,
+                                artifact_prefix=f"{kind}-{attempt}-{offset}-",
+                            )
+                            statuses = {row["id"]: text(row.get("status")) for row in rows}
+                        except (SyncError, OSError, ValueError, KeyError, TypeError):
+                            continue
+                        warning = ""
+                        try:
+                            revision = self._refresh_cached_rows(kind, rows)
+                            self._notify_snapshot_changed(revision)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            warning = "飞书状态已更新，页面缓存待刷新"
+                            with self.lock:
+                                for record_id in statuses:
+                                    self.pending_refresh[kind, record_id] = time.monotonic() + 5
+                        self._settle_confirmations(kind, statuses, cache_warning=warning)
+                if any(pending["remaining"] for pending in due) and attempt < 2:
+                    time.sleep(0.5)
+        with self.lock:
+            unconfirmed = [pending for pending in due if pending["remaining"]]
+            for pending in unconfirmed:
+                pending["retry_at"] = time.monotonic() + 30
+        for pending in unconfirmed:
+            if not pending["future"].done():
+                pending["future"].set_exception(SyncError(f'{pending["action"]}结果待确认，请刷新后检查', uncertain=True))
+        individual_reads = sum((pending["record_count"] + 49) // 50 for pending in due)
+        logger.info(
+            "Issue write confirmation duration=%.2fs batches=%d individual_first_round=%d",
+            time.monotonic() - started, reads, individual_reads,
+        )
+        return bool(unconfirmed)
+
+    def _refresh_pending_records(self):
+        now = time.monotonic()
+        with self.lock:
+            batches = {}
+            for (kind, record_id), due in self.pending_refresh.items():
+                if due <= now:
+                    batches.setdefault(kind, []).append(record_id)
+                    self.pending_refresh[kind, record_id] = now + 30
+        if not batches:
+            return
+        failed = False
+        with tempfile.TemporaryDirectory(prefix="release-lite-refresh-") as directory:
+            for kind, records in batches.items():
+                try:
+                    for offset in range(0, len(records), 50):
+                        batch = records[offset : offset + 50]
+                        rows = self._read_table(
+                            kind, directory, None, record_ids=batch,
+                            artifact_prefix=f"{kind}-{offset}-",
                         )
-                    raise SyncError(
-                        "无法创建群聊，请检查飞书登录状态与建群权限"
-                    )
-                raise SyncError(
-                    "飞书登录失效或权限不足，请重新授权"
-                )
-            if error.get("type") == "network":
-                raise SyncError("无法连接飞书，请检查网络后重试", uncertain=True)
-            raise SyncError(f"飞书{operation}失败，请检查登录状态与访问权限")
-        return payload
+                        revision = self._refresh_cached_rows(kind, rows)
+                        self._notify_snapshot_changed(revision)
+                        failed |= len(rows) < len(batch)
+                except (SyncError, OSError, ValueError, KeyError, TypeError):
+                    failed = True
+                    logger.warning("Issue record refresh failed for %s", kind)
+        return failed
+
+    def _refresh_cached_rows(self, kind, rows):
+        refreshed = {row["id"]: self._normalize(kind, row) for row in rows}
+        if not refreshed:
+            return ""
+        keys = ("requirements", "requirement_context") if kind == "requirements" else ("bugs",)
+        with self.lock:
+            snapshot = {
+                **self.snapshot,
+                **{
+                    key: [
+                        refreshed.get(row["id"], row)
+                        for row in self.snapshot[key]
+                    ]
+                    for key in keys
+                },
+            }
+            revision = self._publish_snapshot(snapshot)
+            for record_id in refreshed:
+                self.pending_refresh.pop((kind, record_id), None)
+            return revision
+
+    def _write_statuses(self, kind, current, status, action, directory, complete):
+        record_ids = list(current)
+        self._settle_confirmations(kind, current)
+        with self.lock:
+            for pending in self.pending_confirmations[:]:
+                if pending["kind"] != kind or pending["remaining"].isdisjoint(record_ids):
+                    continue
+                if not pending["future"].done():
+                    raise IssueBusyError("上次状态更新仍待确认，请刷新后重试")
+                pending["remaining"].difference_update(record_ids)
+                if not pending["remaining"]:
+                    self.pending_confirmations.remove(pending)
+            if len(self.pending_confirmations) >= 100:
+                raise IssueBusyError("数据处理中，请稍后重试")
+        updates = [record_id for record_id in record_ids if current[record_id] != status]
+        if not updates:
+            warning = self._cache_record_fields(kind, record_ids, {"status": status}, "页面缓存待刷新")
+            return complete(warning)
+        field_id = TABLES[kind]["fields"]["status"]
+        for offset in range(0, len(updates), 200):
+            batch = updates[offset : offset + 200]
+            try:
+                self._batch_update_records(kind, {record_id: {field_id: [status]} for record_id in batch}, directory)
+            except (SyncError, OSError) as exc:
+                if not offset and isinstance(exc, SyncError) and not exc.uncertain:
+                    raise
+                # The remote update may already have applied. Only read it back.
+                break
+        return self._register_confirmation(kind, record_ids, status, action, complete)
+
+    def _register_confirmation(self, kind, record_ids, status, action, complete):
+        future = Future()
+
+        def finish(warning):
+            try:
+                result = complete(warning)
+            except Exception as exc:
+                if not future.done():
+                    future.set_exception(exc)
+            else:
+                if not future.done():
+                    future.set_result(result)
+
+        with self.lock:
+            for previous in self.pending_confirmations[:]:
+                if previous["kind"] == kind and previous["status"] == status and previous["future"].done():
+                    previous["remaining"].difference_update(record_ids)
+                    if not previous["remaining"]:
+                        self.pending_confirmations.remove(previous)
+            self.pending_confirmations.append({
+                "kind": kind, "remaining": set(record_ids), "status": status, "action": action,
+                "warning": "", "future": future, "complete": finish, "retry_at": 0,
+                "record_count": len(record_ids),
+            })
+        self._queue_confirmation()
+        return future
 
     @staticmethod
     def _attachment_type(attachment):
@@ -689,8 +794,6 @@ class IssueService:
             }
         records, offset, revision = [], 0, None
         while True:
-            with self.lock:
-                self.progress = f"正在读取{ {'requirements': '需求', 'bugs': 'bug', 'projects': '项目', 'versions': '版本'}[kind] }，已读取 {len(records)} 条…"
             filename = f"{artifact_prefix}{kind}-{offset}.ndjson"
             arguments = [
                 "+record-get" if record_ids else "+record-list",
@@ -709,7 +812,13 @@ class IssueService:
             if not record_ids:
                 arguments.extend(["--offset", str(offset), "--limit", "2000"])
             arguments.extend(["--format", "ndjson", "--output", filename])
-            manifest = self._run(arguments, directory)
+            try:
+                manifest = self._run(arguments, directory)
+            except SyncError as exc:
+                if not exc.uncertain or "无法连接飞书" not in str(exc):
+                    raise
+                time.sleep(0.5)
+                manifest = self._run(arguments, directory)
             if revision is not None and revision != manifest.get("rev"):
                 raise SyncError("飞书数据有变化，请重新同步")
             revision = manifest.get("rev")
@@ -738,6 +847,7 @@ class IssueService:
             if len(page) != manifest.get("records_count"):
                 raise SyncError("飞书数据不完整，请重新同步")
             records.extend(page)
+            logger.info("Feishu %s read offset=%d count=%d", kind, offset, len(page))
             if not manifest.get("has_more"):
                 break
             next_offset = manifest.get("next_offset")
@@ -822,30 +932,12 @@ class IssueService:
         original_ids = {row["id"] for row in records}
         return [row for record_id, row in index.items() if record_id not in original_ids]
 
-    def _read_requirement_parents(self, records, directory, executor=None):
-        index = {row["id"]: row for row in records}
-        attempted, batch_number = set(), 0
-        while True:
-            missing = sorted(
-                {parent_id for row in index.values() for parent_id in self._parent_ids(row)}
-                - index.keys()
-                - attempted
-            )
-            if not missing:
-                break
-            batches = []
-            for offset in range(0, len(missing), 50):
-                batch = missing[offset : offset + 50]
-                attempted.update(batch)
-                batches.append({"record_ids": batch, "artifact_prefix": f"parents-{batch_number}-"})
-                batch_number += 1
-            for parents in self._read_requirement_batches(batches, directory, executor):
-                index.update({row["id"]: row for row in parents})
-        original_ids = {row["id"] for row in records}
-        return [row for record_id, row in index.items() if record_id not in original_ids]
-
-    def _write_snapshot(self, snapshot):
-        write_json(self.cache_dir / "snapshot.json", snapshot)
+    def _publish_snapshot(self, snapshot):
+        path = self.cache_dir / "snapshot.json"
+        write_json(path, snapshot)
+        self.snapshot = snapshot
+        self.snapshot_revision = self._file_revision(path.stat())
+        return self._revision_token(self.snapshot_revision)
 
     def _batch_update_records(self, kind, updates, directory):
         self._run(
@@ -864,38 +956,28 @@ class IssueService:
     def _cache_record_fields(self, kind, record_ids, fields, warning):
         """Update cached copies together while retaining remote-write success on disk errors."""
         with self.lock:
-            if self.snapshot is None:
-                return ""
             keys = ("requirements", "requirement_context") if kind == "requirements" else ("bugs",)
-            def update(snapshot):
-                return {
-                    **snapshot,
-                    **{
-                        key: [{**row, **fields} if row["id"] in record_ids else row for row in snapshot.get(key, [])]
-                        for key in keys
-                    },
-                }
-
-            snapshot = update(self.snapshot)
-            if "automatic" in snapshot:
-                snapshot["automatic"] = update(snapshot["automatic"])
-            self.snapshot = snapshot
+            snapshot = {
+                **self.snapshot,
+                **{
+                    key: [{**row, **fields} if row["id"] in record_ids else row for row in self.snapshot[key]]
+                    for key in keys
+                },
+            }
             try:
-                self._write_snapshot(snapshot)
+                revision = self._publish_snapshot(snapshot)
             except OSError:
+                for record_id in record_ids:
+                    self.pending_refresh[kind, record_id] = time.monotonic() + 5
                 return warning
+        self._notify_snapshot_changed(revision)
         return ""
 
-    def submit_requirements(self, records):
-        return self._update_requirement_statuses(records, "测试中")
-
-    def update_requirement_statuses(self, records, status):
-        if not isinstance(status, str) or status not in {"开发完成", "开发中"}:
+    def prepare_requirement_update(self, records, status, *, submitting_testing=False):
+        if submitting_testing:
+            status = "测试中"
+        elif not isinstance(status, str) or status not in {"开发完成", "开发中"}:
             raise ValueError("只支持修改为“开发完成”或“开发中”")
-        return self._update_requirement_statuses(records, status)
-
-    def _update_requirement_statuses(self, records, status):
-        submitting_testing = status == "测试中"
         action = "提测" if submitting_testing else "状态更新"
         if not isinstance(records, list) or not records:
             raise ValueError("请选择要更新状态的需求")
@@ -914,75 +996,25 @@ class IssueService:
                     "部分需求当前无法提测，请取消勾选后重试"
                 )
             expected[record_id] = record["expected_status"]
+        return lambda: self._update_requirement_statuses(expected, status, action)
+
+    def _update_requirement_statuses(self, expected, status, action):
         record_ids = list(expected)
-        self._start_submission("正在同步数据或更新状态，请稍后重试。")
-        write_attempted = False
+        self._start_submission()
         try:
             with tempfile.TemporaryDirectory(prefix="release-lite-submit-") as directory:
-                # Update only explicitly selected records, including independently selected children.
-                current = {}
-                for offset in range(0, len(record_ids), 50):
-                    rows = self._read_table(
-                        "requirements",
-                        directory,
-                        None,
-                        record_ids=record_ids[offset : offset + 50],
-                        artifact_prefix=f"submit-before-{offset}-",
-                    )
-                    current.update({row["id"]: text(row.get("status")) for row in rows})
+                current = self._read_statuses("requirements", record_ids, directory, "before")
+                self._settle_confirmations("requirements", current)
                 if current.keys() != expected.keys():
                     raise ValueError("需求不存在或无权访问")
-                if any(
-                    current[record_id] != expected_status
-                    or (submitting_testing and current[record_id] not in REQUIREMENT_PRE_TEST_STATUSES)
-                    for record_id, expected_status in expected.items()
-                ):
-                    with self.lock:
-                        self._invalidate_snapshot("requirements")
+                if any(current[record_id] != value for record_id, value in expected.items()):
                     raise IssueBusyError("需求状态已变化，请同步后重试")
-                config = TABLES["requirements"]
-                for offset in range(0, len(record_ids), 200):
-                    payload = {
-                        "update_records": {
-                            item: {config["fields"]["status"]: [status]}
-                            for item in record_ids[offset : offset + 200]
-                        }
-                    }
-                    write_attempted = True
-                    self._batch_update_records(
-                        "requirements", payload["update_records"], directory
-                    )
-                # The write response does not report per-record results; confirm actual statuses.
-                for attempt in range(3):
-                    verified = {}
-                    for offset in range(0, len(record_ids), 50):
-                        rows = self._read_table(
-                            "requirements",
-                            directory,
-                            None,
-                            record_ids=record_ids[offset : offset + 50],
-                            artifact_prefix=f"submit-verify-{attempt}-{offset}-",
-                        )
-                        verified.update({row["id"]: text(row.get("status")) for row in rows})
-                    if all(verified.get(item) == status for item in record_ids):
-                        break
-                    if attempt < 2:
-                        time.sleep(0.5)
-                else:
-                    raise SyncError(f"部分需求{action}结果待确认")
-            warning = self._cache_record_fields(
-                "requirements", expected, {"status": status},
-                "飞书已更新，请重新同步页面数据",
-            )
-            return {"status": status, "updated_count": len(record_ids), "warning": warning}
-        except (SyncError, OSError) as exc:
-            if write_attempted:
-                with self.lock:
-                    self._invalidate_snapshot("requirements")
-                raise SyncError(
-                    f"{action}结果待确认，请同步后检查。{exc}"
-                ) from exc
-            raise SyncError(str(exc)) from exc
+                return self._write_statuses(
+                    "requirements", current, status, action, directory,
+                    lambda warning: {"status": status, "updated_count": len(record_ids), "warning": warning},
+                )
+        except OSError as exc:
+            raise SyncError("需求状态读取失败，请稍后重试") from exc
         finally:
             self._finish_submission()
 
@@ -1018,18 +1050,22 @@ class IssueService:
         return data.get("data", data)
 
     def _save_discussion_share(self, chat_id, directory, identity="user"):
-        result = self._run(
-            ["chats", "link", "--chat-id", chat_id, "--data",
-             json.dumps({"validity_period": "permanently"})],
-            directory, domain="im", identity=identity,
-        )
-        data = self._api_data(result)
-        url = data.get("share_link") or ""
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or not parsed.netloc:
-            raise SyncError("飞书未返回有效的入群链接")
-        write_json(self._discussion_share_path(chat_id), data)
-        return url
+        path = self._discussion_share_path(chat_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self._run(
+                ["chats", "link", "--chat-id", chat_id, "--data",
+                 json.dumps({"validity_period": "permanently"})],
+                directory, domain="im", identity=identity,
+            )
+            data = self._api_data(result)
+            url = data.get("share_link") or ""
+            parsed = urlparse(url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise SyncError("飞书未返回有效的入群链接")
+            write_json(path, data)
+            return url
 
     def access_discussion(self, kind, record_id):
         if kind not in {"bugs", "requirements"}:
@@ -1182,7 +1218,7 @@ class IssueService:
     def _create_discussion(self, kind, record_id, member_fields):
         label = "父需求" if kind == "requirements" else "bug"
         validate_record_id(record_id, label)
-        self._start_submission("数据处理中，请稍后重试")
+        self._start_submission()
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             # A process lock prevents concurrent creation without storing recovery state.
@@ -1207,8 +1243,17 @@ class IssueService:
                     ):
                         raise ValueError("请从主需求创建或关联群聊")
                     chat = self._discussion_chat(row)
-                    created = False
-                    if not chat:
+                    recovery_path = self.cache_dir / "discussion-recovery" / f"{kind}-{record_id}.json"
+                    try:
+                        state = json.loads(recovery_path.read_text(encoding="utf-8"))
+                    except FileNotFoundError:
+                        state = None
+                    created = bool(state and state.get("chat") and (
+                        chat is None or chat["id"] == state["chat"]["id"]
+                    ))
+                    if chat is None and state is not None and not created:
+                        raise SyncError("上次建群结果待确认，请先在飞书检查并关联已有群聊")
+                    if chat is None and not created:
                         records = (
                             self._requirement_discussion_records(row, directory)
                             if kind == "requirements"
@@ -1247,7 +1292,13 @@ class IssueService:
                         ]
                         if members:
                             arguments.extend(["--users", ",".join(members[:50])])
-                        result = self._run(arguments, directory, domain="im")
+                        write_json(recovery_path, {})
+                        try:
+                            result = self._run(arguments, directory, domain="im")
+                        except SyncError as exc:
+                            if not exc.uncertain:
+                                recovery_path.unlink(missing_ok=True)
+                            raise
                         result = result.get("data", result)
                         chat_id = result.get("chat_id")
                         if not isinstance(chat_id, str) or not chat_id.startswith("oc_"):
@@ -1262,7 +1313,10 @@ class IssueService:
                             }
                         )
                         state = {"chat": chat, "remaining_members": members[50:]}
+                        write_json(recovery_path, state)
                         created = True
+                    if not row.get("discussion") and created:
+                        chat = state["chat"]
                         # Recheck the field after group creation before writing it.
                         latest = self._read_table(
                             kind,
@@ -1272,10 +1326,11 @@ class IssueService:
                             artifact_prefix="discussion-check-",
                         )
                         if len(latest) != 1 or latest[0]["id"] != record_id:
-                            raise SyncError(f"群聊已创建，{label}暂时无法访问，请在飞书确认并关联记录后同步")
+                            raise SyncError(f"群聊已创建（{chat['id']}），{label}暂时无法访问，请在飞书确认关联")
                         existing = self._discussion_chat(latest[0])
-                        if existing:
+                        if existing and existing["id"] != chat["id"]:
                             warning = self._cache_discussion(kind, record_id, existing)
+                            recovery_path.unlink(missing_ok=True)
                             return {
                                 "discussion": existing,
                                 "created": False,
@@ -1293,9 +1348,16 @@ class IssueService:
                             }
                         }
                         try:
-                            self._batch_update_records(
-                                kind, payload["update_records"], directory
-                            )
+                            if existing is None and not state.get("link_attempted"):
+                                state["link_attempted"] = True
+                                write_json(recovery_path, state)
+                                try:
+                                    self._batch_update_records(kind, payload["update_records"], directory)
+                                except SyncError as exc:
+                                    if not exc.uncertain:
+                                        state["link_attempted"] = False
+                                        write_json(recovery_path, state)
+                                        raise
                             for attempt in range(3):
                                 verified = self._read_table(
                                     kind,
@@ -1321,11 +1383,11 @@ class IssueService:
                                     time.sleep(0.5)
                             else:
                                 raise SyncError("群聊关联结果待确认")
-                        except SyncError as exc:
+                        except (SyncError, OSError) as exc:
                             raise SyncError(
-                                f"群聊已创建，关联结果待确认，请在飞书确认群聊并关联记录后同步，无需重新建群。{exc}"
+                                f"群聊已创建（{chat['id']}），关联未确认，请在飞书核对。{exc}"
                             ) from exc
-                    warning = self._cache_discussion(kind, record_id, chat)
+                    warning = ""
                     if created:
                         for action in (
                             lambda: self._invite_discussion_members(state, directory),
@@ -1339,30 +1401,47 @@ class IssueService:
                         self._save_discussion_share(chat["id"], directory)
                     except (SyncError, OSError):
                         warning = "；".join(filter(None, [warning, "群聊已关联，但入群链接暂未保存，请检查群分享权限"]))
+                    cache_warning = self._cache_discussion(kind, record_id, chat)
+                    if cache_warning:
+                        warning = "；".join(filter(None, [warning, cache_warning]))
+                    try:
+                        recovery_path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("Unable to clear discussion recovery data")
                     return {"discussion": chat, "created": created, "warning": warning}
         except OSError as exc:
             raise SyncError("群聊处理失败，请先在飞书确认群聊并同步后重试") from exc
         finally:
             self._finish_submission()
 
-    def update_bug_status(self, record_id, status, expected_status):
-        result = self.update_bug_statuses(
-            [{"id": record_id, "expected_status": expected_status}], status
-        )
-        return {"id": record_id, "status": result["status"], "warning": result["warning"]}
+    def prepare_bug_status_update(self, records, status, *, single_id=None):
+        expected = self._validate_bug_update(records, status)
+        return lambda: self._submit_bug_statuses(expected, status, single_id)
 
-    def update_bug_statuses(self, records, status):
-        if self.scheduled_fixes is None:
-            return self._update_bug_statuses(records, status)
-        with self.scheduled_fixes.locked():
-            result = self._update_bug_statuses(records, status)
+    def _submit_bug_statuses(self, expected, status, single_id):
+        scheduled_ids = {}
+        if self.scheduled_fixes is not None:
             try:
-                self.scheduled_fixes.cancel_records([record["id"] for record in records])
+                tasks = self.scheduled_fixes.state()["tasks"]
+                scheduled_ids = {record_id: tasks[record_id]["id"] for record_id in expected if record_id in tasks}
             except (OSError, ValueError):
-                result["warning"] = "状态已更新，但定时任务取消失败，请检查定时设置"
-            return result
+                pass
 
-    def _update_bug_statuses(self, records, status):
+        def complete(warning):
+            if scheduled_ids:
+                try:
+                    with self.scheduled_fixes.locked(wait=True):
+                        self.scheduled_fixes.cancel_records(scheduled_ids, expected_ids=scheduled_ids)
+                except (IssueBusyError, OSError, ValueError):
+                    warning = "状态已更新，但定时任务取消失败，请检查定时设置"
+            if single_id is not None:
+                return {"id": single_id, "status": status, "warning": warning}
+            return {"updated_count": len(expected), "status": status, "warning": warning}
+
+        return self._update_bug_statuses(expected, status, complete)
+
+    @staticmethod
+    def _validate_bug_update(records, status):
         if not isinstance(records, list) or not 1 <= len(records) <= PAGE_SIZE:
             raise ValueError(f"请选择 1 至 {PAGE_SIZE} 条 Bug")
         if not isinstance(status, str) or status not in BUG_TARGET_STATUSES:
@@ -1378,165 +1457,140 @@ class IssueService:
             if not isinstance(record.get("expected_status"), str):
                 raise ValueError("Bug 状态缺失，请刷新后重试")
             expected[record_id] = record["expected_status"]
-        record_ids = list(expected)
-        self._start_submission("数据处理中，请稍后重试")
-        write_attempted = False
+        return expected
+
+    def _update_bug_statuses(self, expected, status, complete, *, active=None, confirm_only=False):
+        self._start_submission()
         try:
             with tempfile.TemporaryDirectory(prefix="release-lite-bug-status-") as directory:
-                rows = self._read_table(
-                    "bugs", directory, None, record_ids=record_ids, artifact_prefix="before-"
-                )
-                current = {row["id"]: text(row.get("status")) for row in rows}
-                if len(rows) != len(expected) or current.keys() != expected.keys():
+                try:
+                    current = self._read_statuses("bugs", list(expected), directory, "before")
+                except SyncError as exc:
+                    if confirm_only:
+                        raise
+                    raise SyncError(str(exc)) from exc
+                self._settle_confirmations("bugs", current)
+                if active is not None and not active():
+                    return None
+                if current.keys() != expected.keys():
                     raise ValueError("Bug 不存在或无权访问")
-                if any(
-                    current[record_id] not in (status, expected_status)
-                    for record_id, expected_status in expected.items()
-                ):
-                    with self.lock:
-                        self._invalidate_snapshot("bugs")
+                if confirm_only and any(value != status for value in current.values()):
+                    return self._register_confirmation("bugs", current, status, "定时修复", complete)
+                if any(current[record_id] not in (status, value) for record_id, value in expected.items()):
                     raise IssueBusyError("Bug 状态已变化，请同步后重试")
-                updates = [record_id for record_id in record_ids if current[record_id] != status]
-                if updates:
-                    config = TABLES["bugs"]
-                    payload = {
-                        "update_records": {
-                            record_id: {config["fields"]["status"]: [status]}
-                            for record_id in updates
-                        }
-                    }
-                    write_attempted = True
-                    self._batch_update_records(
-                        "bugs", payload["update_records"], directory
-                    )
-                    for attempt in range(3):
-                        verified = self._read_table(
-                            "bugs",
-                            directory,
-                            None,
-                            record_ids=record_ids,
-                            artifact_prefix=f"verify-{attempt}-",
-                        )
-                        confirmed = {row["id"]: text(row.get("status")) for row in verified}
-                        if (
-                            len(verified) == len(expected)
-                            and confirmed.keys() == expected.keys()
-                            and all(value == status for value in confirmed.values())
-                        ):
-                            break
-                        if attempt < 2:
-                            time.sleep(0.5)
-                    else:
-                        raise SyncError("状态更新结果待确认")
-            warning = self._cache_record_fields(
-                "bugs", expected, {"status": status},
-                "飞书状态已更新，请重新同步页面数据",
-            )
-            return {"updated_count": len(expected), "status": status, "warning": warning}
-        except (SyncError, OSError) as exc:
-            if write_attempted:
-                with self.lock:
-                    self._invalidate_snapshot("bugs")
-                raise SyncError(
-                    f"状态更新结果待确认，请同步后检查。{exc}"
-                ) from exc
-            raise SyncError(str(exc)) from exc
+                return self._write_statuses("bugs", current, status, "状态更新", directory, complete)
+        except OSError as exc:
+            raise SyncError("Bug 状态读取失败，请稍后重试") from exc
         finally:
             self._finish_submission()
 
-    def _sync(self, date_range, include_requirement_context, kind, sync_id, automatic):
+    def _sync_partition(self, current, index):
+        partition = PARTITIONS[index]
+        with self.lock:
+            if current["started"] is None:
+                current["started"] = time.monotonic()
+                self.last_sync_started = current["started"]
+                current["date_range"] = parse_date_range({}, current["months"])
+            label = {
+                "requirements": "需求", "bugs": "Bug", "projects": "项目",
+                "versions": "版本", "release_calendar": "发布日历",
+            }[partition]
+            self.progress = f"正在读取{label}…"
         try:
-            targets = self._sync_targets(kind)
-            table_names = (*targets, "projects", "versions") if "bugs" in targets else targets
-            release_start, release_end = week_bounds(datetime.now(SHANGHAI).date())
-            with tempfile.TemporaryDirectory(prefix="release-lite-issues-") as directory:
-                # Independent reads share one bounded pool; each table still paginates in order.
-                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="issue-read") as executor:
-                    futures = {
-                        name: executor.submit(self._read_table, name, directory, date_range)
-                        for name in table_names
-                    }
-                    context = []
-                    if "requirements" in targets:
-                        # Read releases independently of the page's creation range and filters.
-                        futures["release_requirements"] = executor.submit(
-                            self._read_release_requirements,
-                            directory,
-                            release_start,
-                            release_end,
-                        )
-                        requirements = futures["requirements"].result()
-                        read_context = (
-                            self._read_requirement_context
-                            if include_requirement_context
-                            else self._read_requirement_parents
-                        )
-                        context = read_context(requirements, directory, executor)
-                    tables = {name: future.result() for name, future in futures.items()}
-            projects = {row["id"]: text(row["name"]) for row in tables.get("projects", [])}
-            versions = {row["id"]: text(row["name"]) for row in tables.get("versions", [])}
-            refreshed = {
-                target: [self._normalize(target, row, projects, versions) for row in tables[target]]
-                for target in targets
-            }
-            metadata = {
-                "date_range": dict(date_range),
-                "timestamp": time.time(),
-                "updated_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-                "context_complete": include_requirement_context,
-                "sync_id": sync_id,
-                "automatic": automatic,
-            }
-            with self.lock:
-                existing = self.snapshot or {
-                    "schema": SNAPSHOT_SCHEMA,
-                    "requirements": [],
-                    "bugs": [],
-                    "requirement_context": [],
-                    "table_sync": {},
-                }
-                previous = existing.get("automatic", {"table_sync": {}}) if automatic else existing
-                snapshot = {
-                    **previous,
-                    **refreshed,
-                    "schema": SNAPSHOT_SCHEMA,
-                    "table_sync": {
-                        **previous["table_sync"],
-                        **{target: dict(metadata) for target in targets},
-                    },
-                }
-                if "requirements" in targets:
-                    snapshot["release_requirements"] = tables["release_requirements"]
-                    snapshot["release_week_start"] = release_start.isoformat()
-                    snapshot["release_calendar_schema"] = RELEASE_CALENDAR_SCHEMA
-                    snapshot["requirement_context"] = [
-                        self._normalize("requirements", row, projects, versions) for row in context
-                    ]
-                if automatic:
-                    snapshot = {**existing, "automatic": snapshot}
-                self._write_snapshot(snapshot)
-                self.snapshot = snapshot
-                for (scope, _), attempt in self.sync_attempts.items():
-                    if self._covers(metadata, attempt["date_range"]) and set(
-                        self._sync_targets(scope)
-                    ).issubset(targets):
-                        attempt["error"] = ""
-                self.progress = "同步完成"
-        except (OSError, ValueError, KeyError, TypeError, SyncError) as exc:
-            with self.lock:
-                self.sync_attempts[kind, automatic]["error"] = (
-                    str(exc)
-                    if isinstance(exc, SyncError)
-                    else "同步失败，请重试"
-                )
-                self.progress = "同步失败"
+            changes, metadata = self._read_partition(partition, current["date_range"])
+            metadata.update(
+                timestamp=time.time(), updated_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                sync_id=current["id"], automatic=current["automatic"], error="",
+            )
+            revision = self._commit_partition(partition, changes, metadata)
+            if partition == "bugs" and self.on_bug_snapshot_changed:
+                try:
+                    self.on_bug_snapshot_changed(revision, current["id"], current["automatic"])
+                except Exception:
+                    logger.exception("Unable to broadcast Bug sync completion")
+            self._notify_snapshot_changed(revision)
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, SyncError) else "同步失败，请重试"
+            current["errors"].append(error)
+            logger.warning("Issue sync partition %s failed: %s", partition, error)
+            try:
+                with self.lock:
+                    metadata = {**self.snapshot["table_sync"].get(partition, {})}
+                revision = self._commit_partition(partition, {}, {
+                    **metadata, "error": error, "failed_at": time.time(),
+                })
+                self._notify_snapshot_changed(revision)
+            except OSError:
+                logger.warning("Unable to record issue sync partition failure")
+            raise SyncError(error) from exc
         finally:
             with self.lock:
-                self.syncing = False
-                self._finish_operation()
+                if index + 1 < len(PARTITIONS):
+                    self._enqueue(SYNC, f"sync-{PARTITIONS[index + 1]}", lambda: self._sync_partition(current, index + 1))
+                else:
+                    self._finish_round(current)
+
+    def _finish_round(self, current):
+        self.sync_round = None
+        self.syncing = False
+        errors = current["errors"]
+        if errors:
+            prefix = "同步失败" if len(errors) == len(PARTITIONS) else "同步部分失败"
+            self.sync_error = f"{prefix}：{errors[0]}"
+        self.progress = ""
+        logger.info("Issue sync round duration=%.2fs failed=%d", time.monotonic() - current["started"], len(errors))
+        pending, self.pending_sync = self.pending_sync, None
+        if pending is not None:
+            self._start_round(pending)
+
+    def _read_partition(self, partition, date_range):
+        with tempfile.TemporaryDirectory(prefix="release-lite-issues-") as directory:
+            if partition == "release_calendar":
+                start, end = week_bounds(datetime.now(SHANGHAI).date())
+                return {
+                    "release_requirements": self._read_release_requirements(directory, start, end),
+                    "release_week_start": start.isoformat(),
+                    "release_calendar_schema": RELEASE_CALENDAR_SCHEMA,
+                }, {}
+            if partition in ("projects", "versions"):
+                rows = self._read_table(partition, directory, None)
+                return {partition: {row["id"]: text(row["name"]) for row in rows}}, {}
+            rows = self._read_table(partition, directory, date_range)
+            changes = {partition: [self._normalize(partition, row) for row in rows]}
+            metadata = {"date_range": date_range}
+            if partition == "requirements":
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="issue-read") as executor:
+                    context = self._read_requirement_context(rows, directory, executor)
+                changes["requirement_context"] = [self._normalize(partition, row) for row in context]
+                metadata["context_complete"] = True
+            return changes, metadata
+
+    def _commit_partition(self, partition, changes, metadata):
+        with self.lock:
+            if partition == "bugs" and "bugs" in changes:
+                previous_range = self.snapshot["table_sync"].get("bugs", {}).get("date_range")
+                previous_ids = {row["id"] for row in self.snapshot["bugs"]}
+                # Extending the sync window backwards must not announce older records.
+                metadata["new_bug_ids"] = [
+                    row["id"] for row in changes["bugs"]
+                    if row["id"] not in previous_ids
+                    and (row.get("created_at") or "")[:10] >= previous_range["created_from"]
+                ] if previous_range and metadata["automatic"] else []
+            snapshot = {
+                **self.snapshot, **changes,
+                "table_sync": {**self.snapshot["table_sync"], partition: metadata},
+            }
+            revision = self._publish_snapshot(snapshot)
+            if partition in changes and partition in ("requirements", "bugs"):
+                refreshed_ids = {row["id"] for row in changes[partition]}
+                if partition == "requirements":
+                    refreshed_ids.update(row["id"] for row in changes["requirement_context"])
+                for record_id in refreshed_ids:
+                    self.pending_refresh.pop((partition, record_id), None)
+            return revision
 
     @staticmethod
-    def _normalize(kind, row, projects, versions):
+    def _normalize(kind, row):
         item = {**row, "kind": kind}
         for key in (
             "title",
@@ -1554,12 +1608,10 @@ class IssueService:
             item[key] = text(row.get(key))
         if kind == "requirements":
             item["priority"] = ""
-        for key, names in (("project", projects), ("version", versions)):
+        for key in ("project", "version"):
             if kind == "bugs":
-                item[key] = [
-                    names.get(value["id"]) or f"未解析关联（{value['id']}）"
-                    for value in row.get(key) or []
-                ]
+                item[key + "_ids"] = [value["id"] for value in row.get(key) or []]
+                item.pop(key, None)
             else:
                 item[key] = row.get(key) or []
         item["parent_ids"] = IssueService._parent_ids(row) if kind == "requirements" else []
@@ -1864,13 +1916,14 @@ class IssueService:
 
     def home_summary(self, filters=None, *, include_family=False):
         filters = filters or {}
-        date_range = parse_date_range(filters)
+        configuration = self._configuration()
+        date_range = parse_date_range(filters, configuration["range_months"])
         conditions = normalize_conditions(filters.get("condition_filter"))
         scope, test_date = parse_dashboard_filters(filters)
         with self.lock:
             self._refresh_snapshot()
-            snapshot = self._snapshot_for_range(date_range, include_family)
-        snapshot = self._with_local_priorities(snapshot)
+            snapshot = self.snapshot
+        snapshot = self._with_local_priorities(with_bug_associations(snapshot))
         today = datetime.now(SHANGHAI).date()
         rows = [
             row for row in snapshot["requirements"] + snapshot["bugs"]
@@ -1923,8 +1976,9 @@ class IssueService:
         )
         return result
 
-    def query(self, kind, filters, page, *, status_only=False):
-        date_range = parse_date_range(filters)
+    def query(self, kind, filters, page, *, status_only=False, count_only=False, notifications_only=False):
+        configuration = self._configuration()
+        date_range = parse_date_range(filters, configuration["range_months"])
         sort_by, sort_order = requirement_sort(filters)
         condition_filter = normalize_conditions(filters.get("condition_filter"), kind=kind)
         dashboard_scope, test_date = parse_dashboard_filters(filters)
@@ -1935,8 +1989,8 @@ class IssueService:
         # Page reads use the latest saved snapshot, including another process's writes.
         with self.lock:
             self._refresh_snapshot()
-            snapshot = self._snapshot_for_range(date_range, include_family)
-            status = self._status(snapshot, date_range, include_family, kind)
+            snapshot = self.snapshot
+            status = self._status(snapshot, date_range, include_family, kind, configuration)
             if not status["ready"] and filters.get("allow_stale") == "1":
                 metadata = snapshot["table_sync"]
                 targets = self._sync_targets(kind)
@@ -1953,7 +2007,9 @@ class IssueService:
                     }
         if status_only or not status["ready"]:
             return {"sync": status}
-        snapshot = self._with_local_priorities(snapshot)
+        snapshot = with_bug_associations(snapshot)
+        if not (count_only or notifications_only):
+            snapshot = self._with_local_priorities(snapshot)
         today = datetime.now(SHANGHAI).date().isoformat()
         all_rows = snapshot["requirements"] + snapshot["bugs"]
         option_rows = [
@@ -1976,6 +2032,19 @@ class IssueService:
                 "release": lambda row: row["status"] == "已修复待发布",
                 "fixed": lambda row: row["status"] == "已修复",
             }
+            if notifications_only:
+                bug_metadata = snapshot["table_sync"].get("bugs", {})
+                new_ids = set(bug_metadata.get("new_bug_ids", ()))
+                return {"sync": status, "bug_notifications": {
+                    "sync_id": bug_metadata.get("sync_id", ""),
+                    "automatic": bug_metadata.get("automatic", False),
+                    "items": [
+                        {"id": row["id"], "title": row["title"]}
+                        for row in selected if row["id"] in new_ids and stages[bug_stage](row)
+                    ] if not bug_metadata.get("error") else [],
+                }}
+            if count_only:
+                return {"sync": status, "total": sum(stages[bug_stage](row) for row in selected)}
             bug_stages = {
                 key: sum(matches(row) for row in selected) for key, matches in stages.items()
             }
@@ -2067,14 +2136,6 @@ class IssueService:
             "counts": counts,
             "items": items,
             "bug_stages": bug_stages,
-            "bug_notifications": {
-                "sync_id": snapshot.get("table_sync", {}).get("bugs", {}).get("sync_id", ""),
-                "automatic": snapshot["table_sync"]["bugs"].get("automatic", False),
-                "all_ids": [row["id"] for row in snapshot["bugs"]],
-                "items": [{"id": row["id"], "title": row["title"]} for row in bugs],
-            }
-            if kind in ("overview", "bugs")
-            else None,
             "dashboard": summarize(
                 requirements,
                 bugs,

@@ -10,17 +10,18 @@ window.IssueManagement = (() => {
     bugs: "Bug 管理"
   };
   const bugMenuCount = document.querySelector("#bugMenuCount");
-  let bugCountScope = "";
+  let bugCountParameters;
+  let pendingBugCountRevision = null;
+  let bugCountRevision = null;
+  let queuedBugCountRevision = null;
+  const dateFields = ["created_from", "created_to"];
+  let explicitDateFields = new Set();
   const autoSyncControl = find("#issueAutoSync");
   const notificationControl = find("#issueBugNotifications");
-  const bugNotifications = BugNotifications.create(notificationControl, () => {
-    if (data) observeBugNotifications(data);
-  });
-  const autoSyncSettings = {
-    overview: false,
-    requirements: false,
-    bugs: false
-  };
+  const bugNotifications = BugNotifications.create(notificationControl);
+  let observedBugSyncId;
+  let notificationSyncId;
+  let autoSyncEnabled = false;
   let syncRequestPending = false;
   let latestSyncStatus = null;
   let snapshotStatusPending = false;
@@ -318,7 +319,21 @@ window.IssueManagement = (() => {
     attachmentViewer = viewer;
     viewer.view(buttons.indexOf(button));
   }
-  const request = ReleaseLite.request;
+  async function request(url, options) {
+    let result = await ReleaseLite.request(url, options);
+    let missedChecks = 0;
+    while (result.task_id) {
+      const taskUrl = `/api/issues/tasks/${encodeURIComponent(result.task_id)}`;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      try {
+        result = await ReleaseLite.request(taskUrl);
+        missedChecks = 0;
+      } catch (error) {
+        if (!(error instanceof TypeError) || ++missedChecks >= 5) throw error;
+      }
+    }
+    return result;
+  }
   function preferenceError(message) {
     find("#issuePreferenceStatus").textContent = message;
     find("#issuePreferenceStatus").hidden = false;
@@ -344,25 +359,20 @@ window.IssueManagement = (() => {
     }).catch(error => preferenceError(`${labels[target]}筛选保存失败：${error.message}`));
     return preferenceQueue;
   }
-  function applyAutoSyncPreferences(preferences, target = kind) {
-    if (preferences?.auto_sync_states) {
-      for (const pageKind of Object.keys(autoSyncSettings)) autoSyncSettings[pageKind] = preferences.auto_sync_states[pageKind] === true;
-    } else {
-      autoSyncSettings[target] = preferences?.auto_sync === true;
-    }
-  }
-  function renderAutoSyncControl() {
-    autoSyncControl.checked = autoSyncSettings[kind];
-    autoSyncControl.indeterminate = kind === "overview" && autoSyncSettings.requirements !== autoSyncSettings.bugs;
-    autoSyncControl.setAttribute("aria-checked", autoSyncControl.indeterminate ? "mixed" : String(autoSyncControl.checked));
+  function applyAutoSyncPreferences(preferences) {
+    if (typeof preferences?.auto_sync !== "boolean") return;
+    autoSyncEnabled = preferences.auto_sync;
+    autoSyncControl.checked = autoSyncEnabled;
+    autoSyncControl.setAttribute("aria-checked", String(autoSyncEnabled));
   }
   function setStatus(sync) {
     latestSyncStatus = sync;
+    if (!autoSyncControl.disabled) applyAutoSyncPreferences(sync);
     form.elements.created_to.readOnly = filters.date_to_today === "1";
     const status = find("#issueSyncStatus");
     const range = sync.date_range;
     if (range) {
-      for (const key of ["created_from", "created_to"]) {
+      for (const key of dateFields) {
         filters[key] = range[key];
         if (document.activeElement !== form.elements[key]) form.elements[key].value = range[key];
       }
@@ -372,32 +382,62 @@ window.IssueManagement = (() => {
     status.classList.toggle("issue-sync-error", Boolean(sync.error));
     status.textContent = [
       sync.error || (sync.syncing ? sync.progress || "同步中…" : ""),
-      cacheNote,
+      sync.outside_sync_range ? "所选日期超出数据同步范围，可前往设置调整" : cacheNote,
       sync.error && sync.ready ? "显示上次同步数据" : "",
       stamp,
     ].filter(Boolean).join(" · ");
     find("#issueSyncButton").disabled = sync.syncing || sync.submitting || submittingRequirements.size > 0 || Boolean(submittingBug || creatingDiscussion);
     find("#issueSyncButton").textContent = sync.syncing ? "同步中…" : "同步数据";
   }
-  function observeBugNotifications(result) {
-    const parameters = new URLSearchParams({ condition_filter: JSON.stringify(conditionFilter) });
-    for (const [key, value] of Object.entries(filters).sort(([left], [right]) => left.localeCompare(right))) {
-      for (const item of Array.isArray(value) ? value : [value]) {
-        if (item !== undefined && item !== null && item !== "") parameters.append(key, item);
-      }
-    }
-    if (kind === "bugs") parameters.set("bug_stage", bugStage);
-    const scope = `${kind}?${parameters}`;
-    bugNotifications.observe(result.bug_notifications, scope, result.sync, autoSyncSettings.bugs, (id) => {
-      const target = id ? new URLSearchParams({
-        created_from: parameters.get("created_from"),
-        created_to: parameters.get("created_to"),
-        date_to_today: parameters.get("date_to_today") || "0",
-        q: id,
-        condition_filter: JSON.stringify({ logic: "and", rules: [] }),
-      }) : new URLSearchParams(parameters);
-      navigate(`bugs?${target}`);
+  function savedBugScope(saved) {
+    return new URLSearchParams({
+      kind: "bugs",
+      allow_stale: "1",
+      bug_stage: "all",
+      q: saved.filters.q || "",
+      date_to_today: saved.filters.date_to_today || "0",
+      condition_filter: JSON.stringify(saved.condition_filter),
     });
+  }
+  function liveBugScope() {
+    const parameters = listFilterParameters();
+    for (const field of dateFields) {
+      if (!explicitDateFields.has(field)) parameters.delete(field);
+    }
+    return parameters;
+  }
+  async function notifyNewBugs(syncId) {
+    if (!syncId || notificationSyncId === syncId) return;
+    if (!bugNotifications.isEnabled()) {
+      observedBugSyncId = syncId;
+      return;
+    }
+    notificationSyncId = syncId;
+    try {
+      const parameters = ((kind === "overview" || kind === "bugs") && canCheckSnapshot())
+        ? liveBugScope()
+        : bugCountParameters !== undefined
+          ? new URLSearchParams(bugCountParameters)
+          : savedBugScope(await request("/api/issues/preferences/bugs"));
+      parameters.set("kind", "bugs");
+      parameters.set("notifications_only", "1");
+      const result = await request("/api/issues/data?" + parameters);
+      if (notificationSyncId !== syncId || result.bug_notifications?.sync_id !== syncId) return;
+      observedBugSyncId = syncId;
+      parameters.delete("notifications_only");
+      bugNotifications.observe(result.bug_notifications, (id) => {
+        const target = id ? new URLSearchParams({
+          ...result.sync.date_range,
+          date_to_today: parameters.get("date_to_today") || "0",
+          q: id,
+          condition_filter: JSON.stringify({ logic: "and", rules: [] }),
+        }) : parameters;
+        navigate(`bugs?${target}`);
+      });
+    } catch (error) {
+      if (notificationSyncId === syncId) notificationSyncId = undefined;
+      console.error(error);
+    }
   }
   function syncParameters() {
     return new URLSearchParams({
@@ -423,7 +463,7 @@ window.IssueManagement = (() => {
     try {
       const { sync } = await request("/api/issues/data?" + parameters);
       if (current !== sequence || !canCheckSnapshot()) return;
-      const fields = ["revision", "ready", "stale", "error", "syncing", "submitting", "date_range"];
+      const fields = ["revision", "ready", "stale", "error", "syncing", "submitting", "date_range", "outside_sync_range", "auto_sync"];
       if (fields.some(field => JSON.stringify(sync[field]) !== JSON.stringify(latestSyncStatus?.[field]))) await load();
     } catch (error) {
       console.error(error);
@@ -431,22 +471,84 @@ window.IssueManagement = (() => {
       snapshotStatusPending = false;
     }
   }
+  function refreshForSnapshot(revision, bugSync) {
+    if (typeof revision !== "string") return;
+    if (latestSyncStatus?.revision !== revision) checkSnapshot();
+    refreshBugMenuCount(revision);
+    if (!bugSync) return;
+    if (observedBugSyncId === undefined) {
+      observedBugSyncId = bugSync.sync_id;
+      return;
+    }
+    if (bugSync.automatic && observedBugSyncId !== bugSync.sync_id) notifyNewBugs(bugSync.sync_id);
+  }
+  if (typeof io === "function") {
+    const issueSocket = io("/issues");
+    issueSocket.on("issue_snapshot_changed", ({ revision }) => refreshForSnapshot(revision));
+    issueSocket.on("issue_bug_snapshot_changed", ({ revision, sync_id, automatic }) => {
+      refreshBugMenuCount(revision);
+      if (automatic) notifyNewBugs(sync_id);
+    });
+    issueSocket.on("issue_sync_settings_changed", checkSnapshot);
+  }
   setInterval(checkSnapshot, 10000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) checkSnapshot();
   });
-  function currentBugCountScope() {
-    return JSON.stringify([bugStage, filters, conditionFilter]);
-  }
-  function setBugMenuCount(count, scope = "") {
-    bugCountScope = scope;
+  function setBugMenuCount(count) {
     ReleaseLite.setCountBadge(bugMenuCount, count, labels.bugs, "记录");
+  }
+  function bugPageActive() {
+    return kind === "bugs" && root.classList.contains("active");
+  }
+  async function refreshBugMenuCount(revision) {
+    if (!bugMenuCount || typeof revision !== "string" || bugPageActive() || revision === bugCountRevision) return;
+    if (pendingBugCountRevision !== null) {
+      if (revision !== pendingBugCountRevision) queuedBugCountRevision = revision;
+      return;
+    }
+    pendingBugCountRevision = revision;
+    try {
+      if (bugCountParameters === undefined) {
+        const saved = await request("/api/issues/preferences/bugs");
+        if (bugCountParameters !== undefined || bugPageActive()) return;
+        bugCountParameters = savedBugScope(saved).toString();
+      }
+      const scope = bugCountParameters;
+      const parameters = new URLSearchParams(scope);
+      parameters.set("count_only", "1");
+      const result = await request("/api/issues/data?" + parameters);
+      if (scope !== bugCountParameters || bugPageActive() || typeof result.total !== "number") return;
+      bugCountRevision = result.sync.revision;
+      setBugMenuCount(result.total);
+    } catch (error) {
+      console.error(error);
+    } finally {
+      pendingBugCountRevision = null;
+      if (queuedBugCountRevision !== null) {
+        const queued = queuedBugCountRevision;
+        queuedBugCountRevision = null;
+        refreshBugMenuCount(queued);
+      }
+    }
+  }
+  function listFilterParameters() {
+    const parameters = new URLSearchParams({
+      kind,
+      allow_stale: "1",
+      condition_filter: JSON.stringify(conditionFilter),
+    });
+    if (kind === "bugs") parameters.set("bug_stage", bugStage);
+    for (const [key, value] of Object.entries(filters)) {
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item !== undefined && item !== null && item !== "") parameters.append(key, item);
+      }
+    }
+    return parameters;
   }
   async function load() {
     clearTimeout(poll);
     const current = ++sequence;
-    const countScope = kind === "bugs" ? currentBugCountScope() : "";
-    if (countScope && countScope !== bugCountScope) setBugMenuCount(0);
     const selectionScope = bugSelectionKey();
     if (selectionScope !== bugSelectionScope) selectedBugs.clear();
     bugSelectionScope = selectionScope;
@@ -467,22 +569,13 @@ window.IssueManagement = (() => {
     renderBugSelection();
     renderRequirementSelection();
     try {
-      const parameters = new URLSearchParams({
-        kind,
-        page
-      });
-      parameters.set("allow_stale", "1");
-      if (kind === "bugs") parameters.set("bug_stage", bugStage);
+      const parameters = listFilterParameters();
+      const requestedFilters = parameters.toString();
+      parameters.set("page", page);
       if (kind === "bugs" && restoringBugId) parameters.set("active_bug", restoringBugId);
-      for (const [key, value] of Object.entries(filters)) {
-        for (const item of Array.isArray(value) ? value : [value]) {
-          if (item !== undefined && item !== null && item !== "") parameters.append(key, item);
-        }
-      }
-      parameters.set("condition_filter", JSON.stringify(conditionFilter));
       const result = await request("/api/issues/data?" + parameters);
       if (current !== sequence) return;
-      const matchesBugCountScope = countScope && countScope === currentBugCountScope();
+      const matchesBugCountScope = bugPageActive() && requestedFilters === listFilterParameters().toString();
       setStatus(result.sync);
       if (kind === "overview") overviewParameters = currentOverviewParameters();
       if (result.sync.ready) {
@@ -494,7 +587,11 @@ window.IssueManagement = (() => {
           return;
         }
         data = result;
-        if (matchesBugCountScope) setBugMenuCount(result.total, currentBugCountScope());
+        if (matchesBugCountScope) {
+          bugCountParameters = liveBugScope().toString();
+          bugCountRevision = requestedFilters === bugCountParameters ? result.sync.revision : null;
+          setBugMenuCount(result.total);
+        }
         if (kind === "requirements") {
           filters.sort_by = result.sort_by;
           filters.sort_order = result.sort_order;
@@ -505,10 +602,8 @@ window.IssueManagement = (() => {
         if (requirementSelectionScope !== bugSelectionKey()) selectedRequirements.clear();
         requirementSelectionScope = bugSelectionKey();
         render();
-        observeBugNotifications(result);
       } else {
         data = null;
-        if (matchesBugCountScope) setBugMenuCount(0);
         find("#issueContent").hidden = true;
       }
       if (result.sync.syncing || result.sync.submitting) {
@@ -681,7 +776,7 @@ window.IssueManagement = (() => {
   function renderBugSelection() {
     const rows = kind === "bugs" ? data?.items || [] : [];
     const count = rows.filter(row => selectedBugs.has(row.id)).length;
-    const busy = Boolean(!data || fixSaving || submittingBug || creatingDiscussion || data.sync.syncing || data.sync.submitting || root.getAttribute("aria-busy") === "true");
+    const busy = Boolean(!data || fixSaving || submittingBug || creatingDiscussion || data.sync.submitting || root.getAttribute("aria-busy") === "true");
     find("#issueBugBatchActions").hidden = kind !== "bugs" || count === 0;
     find("#issueBugSelectionCount").textContent = `已选 ${count} 条`;
     for (const checkbox of root.querySelectorAll("[data-bug-check]")) {
@@ -704,7 +799,7 @@ window.IssueManagement = (() => {
   function renderRequirementSelection() {
     const rows = kind === "requirements" ? data?.items || [] : [];
     const count = rows.filter(row => selectedRequirements.has(row.id)).length;
-    const busy = Boolean(!data || searchSavePending || submittingRequirements.size || creatingDiscussion || data.sync.syncing || data.sync.submitting || root.getAttribute("aria-busy") === "true");
+    const busy = Boolean(!data || searchSavePending || submittingRequirements.size || creatingDiscussion || data.sync.submitting || root.getAttribute("aria-busy") === "true");
     for (const button of root.querySelectorAll("[data-requirement-status]")) {
       const status = button.dataset.requirementStatus;
       const label = status === "测试中" ? "提测" : status;
@@ -903,7 +998,7 @@ window.IssueManagement = (() => {
   }
   async function createRequirementDiscussion(id) {
     const row = data?.items.find(item => item.id === id);
-    if (kind !== "requirements" || !row || row.is_child || creatingDiscussion || submittingRequirements.size || submittingBug || searchSavePending || data.sync.syncing || data.sync.submitting || root.getAttribute("aria-busy") === "true" || row.discussion) return;
+    if (kind !== "requirements" || !row || row.is_child || creatingDiscussion || submittingRequirements.size || submittingBug || searchSavePending || data.sync.submitting || root.getAttribute("aria-busy") === "true" || row.discussion) return;
     const opening = openSequence;
     const showStatus = (message, failed = false) =>
       showActionStatus(find("#issueActionStatus"), message, failed, true);
@@ -941,7 +1036,7 @@ window.IssueManagement = (() => {
   }
   async function createBugDiscussion() {
     const row = data?.items.find(item => item.id === selectedBugId);
-    if (kind !== "bugs" || !row || creatingDiscussion || submittingBug || data.sync.syncing || data.sync.submitting || row.discussion) return;
+    if (kind !== "bugs" || !row || creatingDiscussion || submittingBug || data.sync.submitting || row.discussion) return;
     const opening = openSequence;
     const showStatus = (message, failed = false) => {
       if (selectedBugId !== row.id) return;
@@ -1019,7 +1114,7 @@ window.IssueManagement = (() => {
     const row = data.items.find(item => item.id === selectedBugId);
     renderPinButton();
     const index = data.items.indexOf(row);
-    const busy = Boolean(submittingBug || creatingDiscussion || fixSaving || data.sync.syncing || data.sync.submitting);
+    const busy = Boolean(submittingBug || creatingDiscussion || fixSaving || data.sync.submitting);
     renderBugDiscussion(row, busy);
     find("#issueBugPosition").textContent = row ? `${(page - 1) * data.page_size + index + 1} / ${data.total}` : "";
     const key = JSON.stringify(row || null);
@@ -1060,9 +1155,9 @@ window.IssueManagement = (() => {
   function renderScheduledFix() {
     const row = kind === "bugs" ? data?.items.find(item => item.id === selectedBugId) : null;
     const task = row && scheduledFixes[row.id];
-    const active = task && ["pending", "running"].includes(task.state);
-    const busy = Boolean(fixSaving || submittingBug || creatingDiscussion || data?.sync.syncing || data?.sync.submitting);
-    fixDelayButton.disabled = !row || busy || task?.state === "running" || ["已修复", "已关闭", "无需解决", "已取消", "重复bug", "转需求"].includes(row.status);
+    const active = task && ["pending", "running", "confirming"].includes(task.state);
+    const busy = Boolean(fixSaving || submittingBug || creatingDiscussion || data?.sync.submitting);
+    fixDelayButton.disabled = !row || busy || ["running", "confirming"].includes(task?.state) || ["已修复", "已关闭", "无需解决", "已取消", "重复bug", "转需求"].includes(row.status);
     const countdown = find("#issueBugFixCountdown");
     countdown.hidden = !active;
     let label = "延时修复";
@@ -1071,7 +1166,7 @@ window.IssueManagement = (() => {
       const hours = Math.floor(seconds / 3600);
       const minutes = Math.floor(seconds / 60) % 60;
       const remaining = `${hours ? `${hours}:` : ""}${String(hours ? minutes : Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
-      countdown.textContent = task.state === "running" ? "提交中…" : seconds ? remaining : "等待执行…";
+      countdown.textContent = ["running", "confirming"].includes(task.state) ? "提交中…" : seconds ? remaining : "等待执行…";
       label = `定时修复：${countdown.textContent}，点击调整或取消`;
     }
     fixDelayButton.title = label;
@@ -1082,7 +1177,7 @@ window.IssueManagement = (() => {
     status.classList.toggle("text-danger", failed || Boolean(task?.warning));
     status.hidden = !status.textContent;
     if (fixPopover.matches(":popover-open")) {
-      if (!row || fixPopover.dataset.recordId !== row.id || task?.state === "running") closeFixPopover();
+      if (!row || fixPopover.dataset.recordId !== row.id || ["running", "confirming"].includes(task?.state)) closeFixPopover();
       else {
         find("#issueBugFixCancel").hidden = !active;
         positionFixPopover();
@@ -1124,7 +1219,7 @@ window.IssueManagement = (() => {
     }
     fixPopover.dataset.recordId = row.id;
     const task = scheduledFixes[row.id];
-    const minutes = task && ["pending", "running"].includes(task.state) ? task.minutes : 1;
+    const minutes = task && ["pending", "running", "confirming"].includes(task.state) ? task.minutes : 1;
     fixForm.elements.fix_delay.value = [1, 5, 10].includes(minutes) ? String(minutes) : "custom";
     find("#issueBugFixMinutes").value = [1, 5, 10].includes(minutes) ? 15 : minutes;
     find("#issueBugFixError").hidden = true;
@@ -1235,7 +1330,7 @@ window.IssueManagement = (() => {
   }
   async function updateBugStatus(status) {
     const row = data?.items.find(item => item.id === selectedBugId);
-    if (kind !== "bugs" || !row || fixSaving || submittingBug || creatingDiscussion || data.sync.syncing || data.sync.submitting || row.status === status) return;
+    if (kind !== "bugs" || !row || fixSaving || submittingBug || creatingDiscussion || data.sync.submitting || row.status === status) return;
     const opening = openSequence;
     closeFixPopover();
     const showStatus = (message, failed = false) =>
@@ -1275,7 +1370,7 @@ window.IssueManagement = (() => {
     }
   }
   async function updateSelectedBugStatuses(status) {
-    if (kind !== "bugs" || !data || fixSaving || submittingBug || creatingDiscussion || data.sync.syncing || data.sync.submitting || root.getAttribute("aria-busy") === "true") return;
+    if (kind !== "bugs" || !data || fixSaving || submittingBug || creatingDiscussion || data.sync.submitting || root.getAttribute("aria-busy") === "true") return;
     const records = data.items.filter(row => selectedBugs.has(row.id)).map(row => ({
       id: row.id,
       expected_status: row.status
@@ -1383,7 +1478,6 @@ window.IssueManagement = (() => {
   }
   async function open(nextKind, parameters = new URLSearchParams()) {
     if (!(nextKind in labels)) return;
-    if (nextKind === "bugs") setBugMenuCount(0);
     closeFixPopover();
     fixLastPoll = 0;
     latestSyncStatus = null;
@@ -1415,9 +1509,8 @@ window.IssueManagement = (() => {
     projectBindingLoading = false;
     find("#issueOpenProject").hidden = true;
     if (projectBindingDialog.open) projectBindingDialog.close();
-    bugNotifications.reset();
     notificationControl.hidden = kind === "requirements";
-    renderAutoSyncControl();
+    applyAutoSyncPreferences({ auto_sync: autoSyncEnabled });
     selectedBugId = nextKind === "bugs" ? parameters.get("active_bug") || "" : "";
     restoringBugId = selectedBugId;
     preserveBugStage = nextKind === "bugs" && parameters.has("active_bug");
@@ -1464,7 +1557,6 @@ window.IssueManagement = (() => {
       }
       if (opening !== openSequence) return;
       applyAutoSyncPreferences(preferences);
-      renderAutoSyncControl();
       autoSyncControl.disabled = !preferences;
       const saved = usingUrlFilters ? readUrlFilters(parameters) : preferences;
       filters = usingUrlFilters ?
@@ -1477,6 +1569,9 @@ window.IssueManagement = (() => {
         date_to_today: saved.filters.date_to_today || "0",
         ...dateFilters
       };
+      if (usingUrlFilters || !Object.keys(dateFilters).length) {
+        explicitDateFields = new Set(dateFields.filter(field => filters[field]));
+      }
       conditionFilter = saved.condition_filter;
       if (kind === "requirements") {
         conditionFilter = {
@@ -1500,9 +1595,8 @@ window.IssueManagement = (() => {
       if (autoSyncError) preferenceError(autoSyncError);else find("#issuePreferenceStatus").hidden = true;
     } catch (error) {
       if (opening !== openSequence) return;
-      autoSyncSettings[kind] = false;
+      autoSyncEnabled = false;
       autoSyncControl.checked = false;
-      autoSyncControl.indeterminate = false;
       autoSyncControl.setAttribute("aria-checked", "false");
       if (usingUrlFilters) {
         find("#issueProjectTabs").hidden = true;
@@ -1513,6 +1607,7 @@ window.IssueManagement = (() => {
       filters = {
         ...dateFilters
       };
+      if (!Object.keys(dateFilters).length) explicitDateFields.clear();
       conditionFilter = {
         logic: "and",
         rules: []
@@ -1688,7 +1783,7 @@ window.IssueManagement = (() => {
     }
   }
   async function updateSelectedRequirementStatuses(status) {
-    if (kind !== "requirements" || !data || searchSavePending || submittingRequirements.size || creatingDiscussion || data.sync.syncing || data.sync.submitting || root.getAttribute("aria-busy") === "true" || !form.checkValidity() || filters.created_from > filters.created_to) return;
+    if (kind !== "requirements" || !data || searchSavePending || submittingRequirements.size || creatingDiscussion || data.sync.submitting || root.getAttribute("aria-busy") === "true" || !form.checkValidity() || filters.created_from > filters.created_to) return;
     const selectedRows = data.items.filter(row => selectedRequirements.has(row.id));
     const records = selectedRows.map(row => ({
       id: row.id,
@@ -1748,9 +1843,13 @@ window.IssueManagement = (() => {
     if (!event.target.name || event.target.name === "q") return;
     if (event.target.name === "condition_logic") return conditionBuilder.setLogic(event.target.value);
     filters[event.target.name] = event.target.type === "checkbox" ? event.target.checked ? "1" : "0" : event.target.value;
-    if (event.target.name === "date_to_today") form.elements.created_to.readOnly = event.target.checked;
+    if (event.target.name === "date_to_today") {
+      form.elements.created_to.readOnly = event.target.checked;
+      if (!event.target.checked) explicitDateFields.add("created_to");
+    }
     if (["sort_by", "sort_order"].includes(event.target.name)) collapsedVersions.clear();
-    if (["created_from", "created_to"].includes(event.target.name)) {
+    if (dateFields.includes(event.target.name)) {
+      explicitDateFields.add(event.target.name);
       data = null;
       find("#issueContent").hidden = true;
     } else savePreferences();
@@ -1762,7 +1861,6 @@ window.IssueManagement = (() => {
     "input",
     event => {
     filters.q = event.target.value;
-    if (kind === "bugs" && currentBugCountScope() !== bugCountScope) setBugMenuCount(0);
     selectedBugs.clear();
     renderBugSelection();
     searchSavePending = true;
@@ -1780,6 +1878,7 @@ window.IssueManagement = (() => {
   find("#issueRecentDates").addEventListener(
     "click",
     () => {
+    explicitDateFields.clear();
     delete filters.created_from;
     delete filters.created_to;
     form.elements.created_from.value = "";
@@ -1796,6 +1895,7 @@ window.IssueManagement = (() => {
     clearTimeout(searchTimer);
     searchSavePending = false;
     filters = {};
+    explicitDateFields.clear();
     conditionFilter = {
       logic: "and",
       rules: []
@@ -1848,14 +1948,8 @@ window.IssueManagement = (() => {
     syncRequestPending = true;
     find("#issueSyncButton").disabled = true;
     try {
-      const result = await request(
-        "/api/issues/sync?" + syncParameters(),
-        {
-        method: "POST"
-      }
-      );
+      await request("/api/issues/sync", { method: "POST" });
       if (current !== sequence) return;
-      setStatus(result);
       await load();
     } catch (error) {
       if (current !== sequence) return;
@@ -1867,44 +1961,27 @@ window.IssueManagement = (() => {
     }
   }
   find("#issueSyncButton").addEventListener("click", () => syncData());
-  autoSyncControl.addEventListener(
-    "change",
-    () => {
-    const target = kind,
-      opening = openSequence;
-    const previous = {
-        ...autoSyncSettings
-      },
-      enabled = autoSyncControl.checked;
+  autoSyncControl.addEventListener("change", () => {
+    const target = kind;
+    const opening = openSequence;
+    const enabled = autoSyncControl.checked;
     autoSyncControl.disabled = true;
     preferenceQueue = preferenceQueue.then(async () => {
-      const saved = await request(
-          `/api/issues/preferences/${target}`,
-          {
+      const saved = await request(`/api/issues/preferences/${target}`, {
         method: "PATCH",
-        body: JSON.stringify({
-          auto_sync: enabled
-        })
-      }
-        );
-      applyAutoSyncPreferences(saved, target);
-      if (opening === openSequence && kind === target) {
-        renderAutoSyncControl();
-        find("#issuePreferenceStatus").hidden = true;
-      }
+        body: JSON.stringify({ auto_sync: enabled }),
+      });
+      applyAutoSyncPreferences(saved);
+      if (opening === openSequence) find("#issuePreferenceStatus").hidden = true;
     }).catch(error => {
-      Object.assign(autoSyncSettings, previous);
-      if (opening === openSequence && kind === target) {
-        renderAutoSyncControl();
+      if (opening === openSequence) {
+        applyAutoSyncPreferences({ auto_sync: autoSyncEnabled });
         preferenceError(`自动同步设置保存失败：${error.message}`);
       }
     }).finally(() => {
-      if (opening === openSequence && kind === target) {
-        autoSyncControl.disabled = false;
-      }
+      if (opening === openSequence) autoSyncControl.disabled = false;
     });
-  }
-  );
+  });
   find("#issueCloseDetail").addEventListener("click", () => find("#issueDetailDialog").close());
   find("#issueOpenProject").addEventListener("click", openBoundProject);
   for (const type of ["keydown", "keyup"]) {
@@ -2169,5 +2246,5 @@ window.IssueManagement = (() => {
     if (pin) target.appendChild(createPinButton(pin.route, pin.label));
     renderPinnedPages();
   }
-  return { open, getOverviewParameters, getBugPinTarget, renderPinButton };
+  return { open, getOverviewParameters, getBugPinTarget, renderPinButton, refreshForSnapshot };
 })();

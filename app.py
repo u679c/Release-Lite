@@ -41,7 +41,6 @@ DEFAULT_BROWSE_ROOTS = ("/srv", "/opt", "/var/www", str(Path.home()))
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("RELEASE_LITE_SECRET", secrets.token_hex(32))
-init_issue_management(app, DATA_DIR)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 deploy_locks = {}
 dependency_locks = {}
@@ -700,9 +699,12 @@ def overview():
         p["diagnostic_error_count"] = diagnostics["error_count"]
         p["diagnostic_alert_version"] = diagnostics["alert_version"]
     memory, disk = system_memory_details(), system_disk_usage()
+    issue_service = app.extensions["issue_management"]
     return jsonify(
         {
             "projects": projects,
+            "issue_snapshot_revision": issue_service.snapshot_version(),
+            "issue_bug_sync": issue_service.bug_sync_status(),
             "system": {
                 "hostname": socket.gethostname(),
                 "local_ip": server_ip(),
@@ -1533,6 +1535,7 @@ def init():
 
 
 init()
+init_issue_management(app, DATA_DIR, socketio, DB_PATH)
 if __name__ == "__main__":
     threading.Thread(target=monitor, daemon=True).start()
     socketio.run(app, host="::", port=int(os.environ.get("PORT", 22993)), debug=False)

@@ -1,8 +1,12 @@
+from concurrent.futures import TimeoutError
+
 from flask import Blueprint, current_app, jsonify, request, send_file
 
-from .service import IssueBusyError, IssueService, SyncError, parse_date_range
+from .cli import SyncError
+from .service import IssueBusyError, IssueService, validate_record_id
 from .preferences import PreferenceStore
 from .scheduled_fixes import ScheduledBugFixes
+from .task_history import TaskHistory
 
 
 blueprint = Blueprint(
@@ -14,8 +18,35 @@ blueprint = Blueprint(
 )
 
 
-def init_app(app, data_dir):
-    service = IssueService(data_dir / "issues")
+def init_app(app, data_dir, socketio, database):
+    def notify_snapshot_changed(revision):
+        socketio.emit("issue_snapshot_changed", {"revision": revision}, namespace="/issues")
+
+    def notify_bug_snapshot_changed(revision, sync_id, automatic):
+        socketio.emit(
+            "issue_bug_snapshot_changed",
+            {"revision": revision, "sync_id": sync_id, "automatic": automatic},
+            namespace="/issues",
+        )
+
+    task_history = TaskHistory(database)
+    app.extensions["issue_task_history"] = task_history
+    service = IssueService(
+        data_dir / "issues",
+        on_snapshot_changed=notify_snapshot_changed,
+        on_bug_snapshot_changed=notify_bug_snapshot_changed,
+        task_history=task_history,
+    )
+
+    @socketio.on("connect", namespace="/issues")
+    def send_snapshot_version(auth=None):
+        socketio.emit(
+            "issue_snapshot_changed",
+            {"revision": service.snapshot_version()},
+            namespace="/issues",
+            to=request.sid,
+        )
+
     preferences = PreferenceStore(data_dir / "issues")
     service.scheduled_fixes = ScheduledBugFixes(service)
     app.extensions["issue_management"] = service
@@ -89,25 +120,40 @@ def issue_data():
     except ValueError:
         return jsonify(error="页码必须是整数"), 400
     return uncached_json(
-        service.query(kind, request.args, page, status_only=request.args.get("status_only") == "1")
+        service.query(
+            kind,
+            request.args,
+            page,
+            status_only=request.args.get("status_only") == "1",
+            count_only=kind == "bugs" and request.args.get("count_only") == "1",
+            notifications_only=kind == "bugs" and request.args.get("notifications_only") == "1",
+        )
     )
 
 
 @blueprint.post("/api/issues/sync")
 def issue_sync():
-    # 仅刷新本地缓存，不向飞书写入任何记录或视图配置。
     service = current_app.extensions["issue_management"]
-    kind = request.args.get("kind", "overview")
-    if kind not in ("overview", "requirements", "bugs"):
-        return jsonify(error="不支持的同步范围"), 400
-    date_range = parse_date_range(request.args)
-    include_family = kind == "requirements" and request.args.get("include_family") == "1"
-    sync_id = service.start_sync(
-        date_range, include_requirement_context=include_family, kind=kind
-    )
-    if not sync_id:
-        raise IssueBusyError("正在同步或更新数据，请稍后重试")
-    return jsonify({**service.status(date_range, include_family, kind), "sync_id": sync_id})
+    return uncached_json(sync_id=service.start_sync(), syncing=True)
+
+
+def submit_issue_task(name, action):
+    service = current_app.extensions["issue_management"]
+    task_id, future = service.submit_business(name, action)
+    try:
+        return uncached_json(future.result(timeout=0.5))
+    except TimeoutError:
+        return uncached_json(task_id=task_id), 202
+
+
+@blueprint.get("/api/issues/tasks/<task_id>")
+def issue_task(task_id):
+    future, state = current_app.extensions["issue_management"].business_result(task_id)
+    if future is None:
+        return uncached_json(error="任务状态已失效，请刷新数据后检查结果"), 404
+    if not future.done():
+        return uncached_json(task_id=task_id, state=state), 202
+    return uncached_json(future.result())
 
 
 @blueprint.route("/api/issues/requirement-priorities", methods=["GET", "PUT"])
@@ -136,47 +182,45 @@ def update_requirement_priority(record_id):
 @blueprint.post("/api/issues/requirements/submit-testing")
 def submit_requirements():
     payload = json_payload("提测参数格式不正确")
-    return jsonify(
-        current_app.extensions["issue_management"].submit_requirements(payload.get("records"))
+    action = current_app.extensions["issue_management"].prepare_requirement_update(
+        payload.get("records"), None, submitting_testing=True,
     )
+    return submit_issue_task("submit-requirements", action)
 
 
 @blueprint.post("/api/issues/requirements/status")
 def update_requirement_statuses():
     payload = json_payload("状态更新参数格式不正确")
-    return jsonify(
-        current_app.extensions["issue_management"].update_requirement_statuses(
-            payload.get("records"), payload.get("status")
-        )
+    action = current_app.extensions["issue_management"].prepare_requirement_update(
+        payload.get("records"), payload.get("status"),
     )
+    return submit_issue_task("requirement-status", action)
 
 
 @blueprint.post("/api/issues/bugs/<record_id>/status")
 def update_bug_status(record_id):
     payload = json_payload("状态更新参数格式不正确")
-    return jsonify(
-        current_app.extensions["issue_management"].update_bug_status(
-            record_id,
-            payload.get("status"),
-            payload.get("expected_status"),
-        )
+    action = current_app.extensions["issue_management"].prepare_bug_status_update(
+        [{"id": record_id, "expected_status": payload.get("expected_status")}],
+        payload.get("status"), single_id=record_id,
     )
+    return submit_issue_task("bug-status", action)
 
 
 @blueprint.post("/api/issues/bugs/status")
 def update_bug_statuses():
     payload = json_payload("状态更新参数格式不正确")
-    return jsonify(
-        current_app.extensions["issue_management"].update_bug_statuses(
-            payload.get("records"),
-            payload.get("status"),
-        )
+    action = current_app.extensions["issue_management"].prepare_bug_status_update(
+        payload.get("records"), payload.get("status"),
     )
+    return submit_issue_task("bug-status", action)
 
 
 @blueprint.post("/api/issues/bugs/<record_id>/discussion")
 def create_bug_discussion(record_id):
-    return jsonify(current_app.extensions["issue_management"].create_bug_discussion(record_id))
+    validate_record_id(record_id, "Bug ")
+    action = current_app.extensions["issue_management"].create_bug_discussion
+    return submit_issue_task("bug-discussion", lambda: action(record_id))
 
 
 @blueprint.get("/api/issues/bugs/scheduled-fixes")
@@ -199,9 +243,9 @@ def schedule_bug_fix(record_id):
 
 @blueprint.post("/api/issues/requirements/<record_id>/discussion")
 def create_requirement_discussion(record_id):
-    return jsonify(
-        current_app.extensions["issue_management"].create_requirement_discussion(record_id)
-    )
+    validate_record_id(record_id, "父需求")
+    action = current_app.extensions["issue_management"].create_requirement_discussion
+    return submit_issue_task("requirement-discussion", lambda: action(record_id))
 
 
 @blueprint.post("/api/issues/<kind>/<record_id>/discussion/access")
@@ -227,13 +271,21 @@ def bug_attachment(record_id, file_token):
         return uncached_json(error=str(exc)), 404
 
 
+def notify_issue_sync_settings():
+    socketio = current_app.extensions.get("socketio")
+    if socketio is not None:
+        socketio.emit("issue_sync_settings_changed", {}, namespace="/issues")
+
+
 @blueprint.route("/api/issues/auto-sync-settings", methods=["GET", "PUT"])
 def issue_auto_sync_settings():
     payload = json_payload("自动同步设置格式不正确") if request.method == "PUT" else None
     try:
-        return uncached_json(
-            current_app.extensions["issue_preferences"].auto_sync_configuration(payload)
-        )
+        settings = current_app.extensions["issue_preferences"].auto_sync_configuration(payload)
+        if settings.pop("range_changed"):
+            current_app.extensions["issue_management"].start_sync()
+            notify_issue_sync_settings()
+        return uncached_json(settings)
     except OSError:
         return jsonify(error="自动同步设置读取或保存失败，请重试"), 503
 
@@ -244,10 +296,10 @@ def issue_preferences(kind):
         return jsonify(error="不支持的页面类型"), 400
     payload = json_payload("页面配置格式不正确") if request.method in ("PUT", "PATCH") else None
     try:
-        return jsonify(
-            current_app.extensions["issue_preferences"].access(
-                kind, payload, patch=request.method == "PATCH"
-            )
-        )
+        patch = request.method == "PATCH"
+        result = current_app.extensions["issue_preferences"].access(kind, payload, patch=patch)
+        if patch:
+            notify_issue_sync_settings()
+        return uncached_json(result)
     except OSError:
         return jsonify(error="筛选设置读取或保存失败，请重试"), 503

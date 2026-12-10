@@ -18,6 +18,13 @@
       </select>
       <span class="small muted" id="issueAutoSyncIntervalStatus" role="status"></span>
     </div>
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+      <label for="issueSyncRange">数据同步范围</label>
+      <span>最近</span>
+      <input class="form-control form-control-sm w-auto" id="issueSyncRange" type="number" min="1" step="1" value="2" required aria-describedby="issueSyncRangeStatus" disabled />
+      <span>个月</span>
+      <span class="small muted" id="issueSyncRangeStatus" role="status"></span>
+    </div>
     <button class="btn btn-outline-primary settings-entry" id="openRequirementPriorities" type="button">
       <i class="bi bi-list-ol" aria-hidden="true"></i><span>需求优先级</span><i class="bi bi-chevron-right" aria-hidden="true"></i>
     </button>

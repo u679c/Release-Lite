@@ -3,7 +3,9 @@
 import fcntl
 import json
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .conditions import normalize_conditions
 from .storage import write_json
@@ -25,9 +27,10 @@ FILTER_KEYS = (
     "sort_order",
     "date_to_today",
 )
-AUTO_SYNC_CHILDREN = ("requirements", "bugs")
 AUTO_SYNC_INTERVAL_OPTIONS = (1, 3, 5, 10, 15, 30, 60)
 DEFAULT_AUTO_SYNC_INTERVAL_MINUTES = 5
+DEFAULT_SYNC_RANGE_MONTHS = 2
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def requirement_sort(filters):
@@ -45,9 +48,6 @@ def requirement_sort(filters):
 def normalize_preferences(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get("filters", {}), dict):
         raise ValueError("筛选配置格式不正确")
-    auto_sync = payload.get("auto_sync", False)
-    if not isinstance(auto_sync, bool):
-        raise ValueError("自动同步设置无效")
     filters = {}
     for key in FILTER_KEYS:
         value = payload.get("filters", {}).get(key, "")
@@ -101,36 +101,30 @@ def normalize_preferences(payload):
         "condition_filter": normalize_conditions(condition_filter),
         "requirement_projects": projects,
         "active_project": active if active in projects else "",
-        "auto_sync": auto_sync,
     }
 
 
-def auto_sync_settings(saved):
-    children = {
-        kind: normalize_preferences(saved.get(kind, {}))["auto_sync"] for kind in AUTO_SYNC_CHILDREN
-    }
-    return {**children, "overview": all(children.values())}
+def max_sync_range_months():
+    today = datetime.now(SHANGHAI).date()
+    # The sync query uses the day before the start as its exclusive lower bound.
+    return (today.year - 2) * 12 + today.month - 1
 
 
-def preference_response(saved, kind):
-    settings = auto_sync_settings(saved)
-    preferences = normalize_preferences(saved.get(kind, {}))
-    preferences["condition_filter"] = normalize_conditions(preferences["condition_filter"], kind=kind)
+def sync_configuration(saved, max_months):
+    configuration = saved.get("sync") or {}
+    # Preserve auto-sync when either page previously enabled it.
+    enabled = configuration.get("auto_sync", any(
+        saved.get(kind, {}).get("auto_sync") is True for kind in ("requirements", "bugs")
+    ))
+    interval = configuration.get("interval_minutes", saved.get("auto_sync_interval_minutes"))
+    months = configuration.get("range_months")
     return {
-        **preferences,
-        "auto_sync": settings[kind],
-        "auto_sync_interval_minutes": auto_sync_interval_minutes(saved),
-        "auto_sync_states": settings,
-        "auto_sync_indeterminate": kind == "overview"
-        and settings["requirements"] != settings["bugs"],
+        "auto_sync": enabled is True,
+        "interval_minutes": interval if type(interval) is int and interval in AUTO_SYNC_INTERVAL_OPTIONS
+        else DEFAULT_AUTO_SYNC_INTERVAL_MINUTES,
+        "range_months": months if type(months) is int and 1 <= months <= max_months
+        else DEFAULT_SYNC_RANGE_MONTHS,
     }
-
-
-def auto_sync_interval_minutes(saved):
-    interval = saved.get("auto_sync_interval_minutes")
-    if type(interval) is int and interval in AUTO_SYNC_INTERVAL_OPTIONS:
-        return interval
-    return DEFAULT_AUTO_SYNC_INTERVAL_MINUTES
 
 
 class PreferenceStore:
@@ -155,48 +149,50 @@ class PreferenceStore:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def auto_sync_configuration(self, payload=None):
+        max_months = max_sync_range_months()
         if payload is not None:
-            interval = payload.get("interval_minutes") if isinstance(payload, dict) else None
-            if type(interval) is not int or interval not in AUTO_SYNC_INTERVAL_OPTIONS:
-                raise ValueError("请选择支持的自动同步间隔")
+            if not payload or set(payload) - {"interval_minutes", "range_months"}:
+                raise ValueError("自动同步设置无效")
+            if "interval_minutes" in payload:
+                interval = payload["interval_minutes"]
+                if type(interval) is not int or interval not in AUTO_SYNC_INTERVAL_OPTIONS:
+                    raise ValueError("请选择支持的自动同步间隔")
+            if "range_months" in payload:
+                months = payload["range_months"]
+                if type(months) is not int or not 1 <= months <= max_months:
+                    raise ValueError(f"请输入 1～{max_months} 的整数月数")
         with self._locked_preferences() as (saved, path):
+            configuration = sync_configuration(saved, max_months)
+            range_changed = payload is not None and payload.get(
+                "range_months", configuration["range_months"]
+            ) != configuration["range_months"]
             if payload is not None:
-                saved["auto_sync_interval_minutes"] = interval
+                configuration.update(payload)
+                saved["sync"] = configuration
                 write_json(path, saved, indent=2)
             return {
-                "interval_minutes": auto_sync_interval_minutes(saved),
+                **configuration,
                 "interval_options": AUTO_SYNC_INTERVAL_OPTIONS,
+                "max_range_months": max_months,
+                "range_changed": range_changed,
             }
 
     def access(self, kind, payload=None, *, patch=False):
         if patch and (
-            not isinstance(payload, dict)
-            or set(payload) != {"auto_sync"}
-            or not isinstance(payload["auto_sync"], bool)
+            set(payload) != {"auto_sync"} or not isinstance(payload["auto_sync"], bool)
         ):
             raise ValueError("自动同步设置无效")
         normalized = normalize_preferences(payload) if payload is not None and not patch else None
         with self._locked_preferences() as (saved, path):
-            if payload is None:
-                return preference_response(saved, kind)
-            current = normalize_preferences(saved.get(kind, {}))
-            current["auto_sync"] = auto_sync_settings(saved)[kind]
+            configuration = sync_configuration(saved, max_sync_range_months())
             if patch:
-                normalized = {**current, "auto_sync": payload["auto_sync"]}
-            elif "auto_sync" not in payload:
-                # Filter changes from another tab must not reset the server's Auto setting.
-                normalized["auto_sync"] = current["auto_sync"]
-            saved[kind] = normalized
-            if kind == "overview" and "auto_sync" in payload:
-                for child in AUTO_SYNC_CHILDREN:
-                    saved[child] = {
-                        **normalize_preferences(saved.get(child, {})),
-                        "auto_sync": payload["auto_sync"],
-                    }
-            # The parent is always derived from both children; commit the linkage atomically.
-            saved["overview"] = {
-                **normalize_preferences(saved.get("overview", {})),
-                "auto_sync": auto_sync_settings(saved)["overview"],
-            }
-            write_json(path, saved, indent=2)
-            return preference_response(saved, kind)
+                configuration["auto_sync"] = payload["auto_sync"]
+                saved["sync"] = configuration
+                write_json(path, saved, indent=2)
+            elif normalized is not None:
+                saved["sync"] = configuration
+                saved[kind] = normalized
+                write_json(path, saved, indent=2)
+            preferences = normalize_preferences(saved.get(kind, {}))
+            preferences["condition_filter"] = normalize_conditions(preferences["condition_filter"], kind=kind)
+            return {**preferences, "auto_sync": configuration["auto_sync"]}

@@ -1,4 +1,4 @@
-/* New bug alerts share a baseline across pages, but only automatic syncs can notify. */
+/* New Bug alerts are delivered by the automatic sync callback. */
 window.BugNotifications = (() => {
   const storageKey = "release-lite-bug-notifications-enabled";
   const browserSupported = () => window.isSecureContext && "Notification" in window;
@@ -65,21 +65,13 @@ window.BugNotifications = (() => {
     }
   }
 
-  function create(button, onChange) {
+  function create(button) {
     let enabled = false;
-    let scope = null;
-    let seenIds = null;
     let lastSyncId = null;
     try {
       enabled = localStorage.getItem(storageKey) === "1";
     } catch {
       /* Notifications remain available for this page when storage is restricted. */
-    }
-
-    function reset() {
-      scope = null;
-      seenIds = null;
-      lastSyncId = null;
     }
 
     function render() {
@@ -97,14 +89,12 @@ window.BugNotifications = (() => {
           await Notification.requestPermission();
         }
         enabled = !enabled;
-        reset();
         try {
           localStorage.setItem(storageKey, enabled ? "1" : "0");
         } catch {
           /* Keep the in-memory preference. */
         }
         render();
-        onChange();
         if (enabled && (!browserSupported() || Notification.permission !== "granted")) {
           toast("站内提醒已开启，浏览器通知未授权", "info");
         }
@@ -118,9 +108,7 @@ window.BugNotifications = (() => {
     window.addEventListener("storage", (event) => {
       if (event.key !== storageKey && event.key !== null) return;
       enabled = event.key === storageKey && event.newValue === "1";
-      reset();
       render();
-      onChange();
     });
 
     function summary(records) {
@@ -137,23 +125,14 @@ window.BugNotifications = (() => {
       });
     }
 
-    function observe(payload, nextScope, sync, allowNotify, onOpen) {
-      if (!payload || !sync.ready || sync.stale || sync.syncing || sync.error) return;
-      if (scope !== nextScope || seenIds === null) {
-        scope = nextScope;
-        seenIds = new Set(payload.all_ids);
-        lastSyncId = payload.sync_id;
-        return;
-      }
-      const records = payload.items.filter((row) => !seenIds.has(row.id));
-      for (const id of payload.all_ids) seenIds.add(id);
-      const shouldNotify = enabled && allowNotify && payload.automatic && payload.sync_id && payload.sync_id !== lastSyncId;
+    function observe(payload, onOpen) {
+      if (!enabled || !payload?.automatic || !payload.sync_id || payload.sync_id === lastSyncId) return;
       lastSyncId = payload.sync_id;
-      if (shouldNotify && records.length) notify(records, onOpen);
+      if (payload.items.length) notify(payload.items, onOpen);
     }
 
     render();
-    return { observe, reset };
+    return { observe, isEnabled: () => enabled };
   }
 
   return { create, show };

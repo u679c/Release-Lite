@@ -1,54 +1,68 @@
 window.ReleaseLiteSettings = (() => {
   const autoSyncInterval = document.querySelector("#issueAutoSyncInterval");
+  const syncRange = document.querySelector("#issueSyncRange");
+  const syncRangeStatus = document.querySelector("#issueSyncRangeStatus");
   const autoSyncStatus = document.querySelector("#issueAutoSyncIntervalStatus");
   const autoSyncSettingsUrl = "/api/issues/auto-sync-settings";
   let autoSyncBusy = false;
-  let savedInterval = "";
+  let savedSettings = null;
 
-  function setAutoSyncStatus(message = "", failed = false) {
-    autoSyncStatus.textContent = message;
-    autoSyncStatus.classList.toggle("text-danger", failed);
+  function setAutoSyncStatus(status, message = "", failed = false) {
+    status.textContent = message;
+    status.classList.toggle("text-danger", failed);
   }
+
+  function applySyncSettings() {
+    autoSyncInterval.value = savedSettings?.interval_minutes ?? "";
+    syncRange.value = savedSettings?.range_months ?? 2;
+    syncRange.max = savedSettings?.max_range_months ?? "";
+    autoSyncInterval.disabled = syncRange.disabled = autoSyncBusy || !savedSettings;
+  }
+
   async function loadAutoSyncInterval() {
     if (autoSyncBusy) return;
     autoSyncBusy = true;
-    autoSyncInterval.disabled = true;
-    setAutoSyncStatus("读取中…");
+    applySyncSettings();
+    setAutoSyncStatus(autoSyncStatus, "读取中…");
+    setAutoSyncStatus(syncRangeStatus);
     try {
-      const settings = await ReleaseLite.request(autoSyncSettingsUrl);
-      autoSyncInterval.replaceChildren(...settings.interval_options.map(minutes =>
+      savedSettings = await ReleaseLite.request(autoSyncSettingsUrl);
+      autoSyncInterval.replaceChildren(...savedSettings.interval_options.map(minutes =>
         new Option(minutes === 60 ? "1 小时" : `${minutes} 分钟`, minutes)
       ));
-      savedInterval = String(settings.interval_minutes);
-      autoSyncInterval.value = savedInterval;
-      setAutoSyncStatus();
+      setAutoSyncStatus(autoSyncStatus);
     } catch (error) {
-      setAutoSyncStatus(`读取失败：${error.message}`, true);
+      setAutoSyncStatus(autoSyncStatus, `读取失败：${error.message}`, true);
     } finally {
-      autoSyncInterval.disabled = !savedInterval;
       autoSyncBusy = false;
+      applySyncSettings();
     }
   }
-  autoSyncInterval.addEventListener("change", async () => {
-    if (autoSyncBusy) return;
-    autoSyncBusy = true;
-    autoSyncInterval.disabled = true;
-    setAutoSyncStatus("保存中…");
-    try {
-      const settings = await ReleaseLite.request(autoSyncSettingsUrl, {
-        method: "PUT",
-        body: JSON.stringify({ interval_minutes: Number(autoSyncInterval.value) }),
-      });
-      savedInterval = String(settings.interval_minutes);
-      setAutoSyncStatus("已保存");
-    } catch (error) {
-      setAutoSyncStatus(`保存失败：${error.message}`, true);
-    } finally {
-      autoSyncInterval.value = savedInterval;
-      autoSyncInterval.disabled = false;
-      autoSyncBusy = false;
-    }
-  });
+
+  function bindSyncSetting(input, field, status) {
+    input.addEventListener("change", async () => {
+      if (autoSyncBusy || !input.reportValidity()) return;
+      const value = Number(input.value);
+      autoSyncBusy = true;
+      autoSyncInterval.disabled = syncRange.disabled = true;
+      setAutoSyncStatus(status, "保存中…");
+      try {
+        savedSettings = await ReleaseLite.request(autoSyncSettingsUrl, {
+          method: "PUT",
+          body: JSON.stringify({ [field]: value }),
+        });
+        setAutoSyncStatus(status, "已保存");
+      } catch (error) {
+        setAutoSyncStatus(status, `保存失败：${error.message}`, true);
+      } finally {
+        autoSyncBusy = false;
+        applySyncSettings();
+      }
+    });
+  }
+
+  bindSyncSetting(autoSyncInterval, "interval_minutes", autoSyncStatus);
+  bindSyncSetting(syncRange, "range_months", syncRangeStatus);
 
   // Requirement priority changes are committed on Save.
   const dialog = document.querySelector("#requirementPrioritiesDialog");

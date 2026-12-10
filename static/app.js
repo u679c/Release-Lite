@@ -816,6 +816,7 @@ async function enableProjectErrorBrowserNotifications(button) {
 async function refresh() {
   try {
     const d = await api("/api/overview");
+    IssueManagement.refreshForSnapshot(d.issue_snapshot_revision, d.issue_bug_sync);
     projectList = d.projects;
     renderProjectDiagnosticCounts();
     pinnedProjectsLoaded = true;
