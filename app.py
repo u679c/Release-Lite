@@ -1099,6 +1099,41 @@ def operations():
     )
 
 
+@app.get("/api/system-records")
+def system_records():
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+    except ValueError:
+        return jsonify(error="页码必须是整数"), 400
+    section = request.args.get("section", "operations")
+    page_size = request.args.get("page_size", 30, type=int)
+    sort = request.args.get("sort", "desc")
+    if page_size not in (10, 20, 30, 50) or sort not in ("asc", "desc"):
+        return jsonify(error="分页或排序参数无效"), 400
+    if section not in {"operations", "tasks"}:
+        return jsonify(error="不支持的记录分类"), 400
+    try:
+        if section == "tasks":
+            result = app.extensions["issue_task_history"].page(page, page_size)
+        else:
+            with closing(db()) as c:
+                c.execute("BEGIN")
+                total = c.execute("SELECT COUNT(*) FROM operation_logs").fetchone()[0]
+                pages = max(1, (total + page_size - 1) // page_size)
+                page = min(page, pages)
+                direction = "ASC" if sort == "asc" else "DESC"
+                items = c.execute(
+                    f"""SELECT o.*, p.name AS project_name FROM operation_logs o
+                        LEFT JOIN projects p ON p.id=o.project_id
+                        ORDER BY julianday(o.created_at) {direction}, o.id {direction} LIMIT ? OFFSET ?""",
+                    (page_size, (page - 1) * page_size),
+                ).fetchall()
+                result = {"items": [dict(item) for item in items], "page": page, "pages": pages, "total": total}
+    except sqlite3.Error:
+        return jsonify(error="系统记录读取失败，请稍后重试"), 503
+    return jsonify(result), 200, {"Cache-Control": "no-store"}
+
+
 @app.post("/webhook/<int:project_id>/<secret>")
 def webhook(project_id, secret):
     p = project_or_404(project_id)

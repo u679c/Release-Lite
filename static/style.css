@@ -2009,3 +2009,84 @@ a {
     gap: 8px 18px;
   }
 }
+
+.system-records-card {
+  padding: 0;
+}
+.system-records-tabs {
+  display: flex;
+  gap: 26px;
+  padding: 14px 20px 0;
+  border-bottom: 1px solid var(--line);
+}
+.system-records-table-wrap {
+  margin: 14px 20px 0;
+  border-radius: 8px 8px 0 0;
+}
+.system-records-table {
+  border-top: 0;
+}
+.system-records-table th,
+.system-records-table td {
+  height: auto;
+  padding: 10px 14px;
+  vertical-align: middle;
+}
+.system-records-table td:nth-last-child(-n + 3),
+.system-record-name {
+  white-space: nowrap;
+}
+.system-record-name {
+  font-weight: 600;
+}
+.system-records-table tbody tr:hover > td {
+  background: var(--blue-soft);
+}
+.record-action-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 27px;
+  height: 27px;
+  margin-right: 8px;
+  border-radius: 7px;
+  background: var(--canvas);
+}
+.record-action-icon.start-button {
+  color: var(--green);
+  background: #ecfdf3;
+}
+.record-action-icon.stop-button {
+  color: var(--red);
+  background: #fef3f2;
+}
+.system-records-pagination,
+.system-records-pagination > div,
+#systemRecordsPages {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.system-records-pagination > div,
+#systemRecordsPages {
+  display: flex;
+  gap: 6px;
+}
+#systemRecordsPages button {
+  min-width: 32px;
+}
+.system-records-ellipsis {
+  padding: 0 4px;
+}
+#systemRecordsPageSize {
+  width: auto;
+}
+.system-record-details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 18px;
+  margin: 0;
+}
+.system-record-details dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

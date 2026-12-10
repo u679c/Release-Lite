@@ -86,7 +86,7 @@ function activatePage(page) {
   });
   if (page === "tmux") setTimeout(loadTmuxSessions, 0);
   if (page === "storage") setTimeout(loadStorageLogs, 0);
-  if (page === "operations") loadOperations();
+  if (page === "operations") loadSystemRecords();
   if (page === "overview") HomeIssues.refresh();
   if (page === "settings") window.ReleaseLiteSettings?.loadAutoSyncInterval();
 }
@@ -107,7 +107,7 @@ const pageTabLabels = new Map([
   ["bugs", "Bug 管理"],
   ["tmux", "Tmux 管理"],
   ["storage", "日志管理"],
-  ["operations", "操作记录"],
+  ["operations", "系统记录"],
   ["settings", "设置"],
 ]);
 const openedPageTabs = new Map();
@@ -860,23 +860,190 @@ async function refresh() {
           .join("")
       : '<span class="muted">暂无项目，请前往项目管理新建</span>';
     renderProjects();
-    if ($("#operations-page").classList.contains("active")) await loadOperations();
+    if ($("#operations-page").classList.contains("active")) await loadSystemRecords();
   } catch (e) {
     console.error(e);
   }
 }
-async function loadOperations() {
+const systemRecordSections = {
+  operations: { columns: ["操作", "项目", "详情", "PID", "操作时间", ""], empty: "暂无操作记录" },
+  tasks: { columns: ["任务", "优先级", "状态", "入队时间", "排队耗时", "处理耗时", ""], empty: "暂无任务记录" },
+};
+const issueTaskLabels = {
+  "submit-requirements": "需求提测",
+  "requirement-status": "需求状态更新",
+  "bug-status": "Bug 状态更新",
+  "requirement-discussion": "创建需求讨论群",
+  "bug-discussion": "创建 Bug 讨论群",
+  "scheduled-bug-fix": "定时修复 Bug",
+  "confirm-issues": "写后确认与缓存刷新",
+  "sync-requirements": "同步需求",
+  "sync-bugs": "同步 Bug",
+  "sync-projects": "同步项目",
+  "sync-versions": "同步版本",
+  "sync-release_calendar": "同步发布日历",
+};
+const issueTaskStates = {
+  queued: "排队中",
+  running: "执行中",
+  confirming: "确认中",
+  completed: "已完成",
+  failed: "失败",
+  unconfirmed: "结果待确认",
+  warning: "完成，有待处理事项",
+  cancelled: "已取消",
+  interrupted: "已中断",
+};
+const systemRecordPages = { operations: 1, tasks: 1 };
+const systemRecordPageSizes = { operations: 10, tasks: 10 };
+let systemRecordSection = "operations";
+let systemRecordSort = "desc";
+let systemRecordRequest = null;
+let visibleSystemRecords = [];
+const systemRecordDate = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium",
+});
+
+function selectSystemRecordSection(section) {
+  if (!Object.hasOwn(systemRecordSections, section) || section === systemRecordSection) return;
+  systemRecordSection = section;
+  for (const button of document.querySelectorAll("[data-record-section]")) {
+    const selected = button.dataset.recordSection === section;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  $("#systemRecordsBody").replaceChildren();
+  $("#systemRecordsPageInfo").textContent = "";
+  $("#systemRecordsPages").replaceChildren();
+  $("#systemRecordsPageSize").value = systemRecordPageSizes[section];
+  loadSystemRecords();
+}
+
+function turnSystemRecordPage(page) {
+  systemRecordPages[systemRecordSection] = page;
+  loadSystemRecords();
+}
+
+function systemRecordTimestamp(value) {
+  if (value == null) return "—";
+  const date = new Date(typeof value === "number" ? value * 1000 : value);
+  return Number.isNaN(date.getTime()) ? value : systemRecordDate.format(date);
+}
+
+function issueTaskRow(task) {
+  const duration = (start, end) => start != null && end != null
+    ? `${Math.max(0, end - start).toFixed(1)} 秒`
+    : "—";
+  return [
+    issueTaskLabels[task.name] || task.name,
+    `P${task.priority}`,
+    issueTaskStates[task.state] || task.state,
+    systemRecordTimestamp(task.queued_at),
+    duration(task.queued_at, task.started_at),
+    duration(task.started_at, task.finished_at),
+  ];
+}
+
+function operationRecordRow(item) {
+  const pid = /^(?:原 )?PID (\d+)$/.exec(item.details || "")?.[1];
+  return [item.action, item.project_name || "—", pid ? "—" : item.details || "—",
+    pid || "—", systemRecordTimestamp(item.created_at)];
+}
+
+function systemRecordIcon(action) {
+  if (action === "启动") return '<i class="bi bi-play-fill record-action-icon start-button" aria-hidden="true"></i>';
+  if (action === "停止") return '<i class="bi bi-stop-fill record-action-icon stop-button" aria-hidden="true"></i>';
+  const icon = /更新|重启/.test(action) ? "arrow-repeat" : "file-earmark-text";
+  return `<i class="bi bi-${icon} record-action-icon" aria-hidden="true"></i>`;
+}
+
+function renderSystemRecordPages(page, pages) {
+  const button = (target, label, description, disabled = false) =>
+    `<button class="btn btn-sm ${target === page && !disabled ? "btn-primary" : "btn-outline-secondary"}" type="button" aria-label="${description}" ${target === page && !disabled ? 'aria-current="page"' : ""} ${disabled ? "disabled" : ""} onclick="turnSystemRecordPage(${target})">${label}</button>`;
+  const start = Math.max(1, Math.min(page - 2, pages - 4));
+  const end = Math.min(pages, start + 4);
+  const numbers = [];
+  if (start > 1) numbers.push(1);
+  if (start > 2) numbers.push(null);
+  for (let number = start; number <= end; number++) numbers.push(number);
+  if (end < pages - 1) numbers.push(null);
+  if (end < pages) numbers.push(pages);
+  $("#systemRecordsPages").innerHTML =
+    button(page - 1, '<i class="bi bi-chevron-left" aria-hidden="true"></i>', "上一页", page <= 1) +
+    numbers.map(number => number === null
+      ? '<span class="system-records-ellipsis" aria-hidden="true">…</span>'
+      : button(number, number, `第 ${number} 页`)).join("") +
+    button(page + 1, '<i class="bi bi-chevron-right" aria-hidden="true"></i>', "下一页", page >= pages);
+}
+
+function viewSystemRecord(index) {
+  const item = visibleSystemRecords[index];
+  if (!item) return;
+  const section = systemRecordSection;
+  let fields = systemRecordSections[section].columns.slice(0, -1);
+  let values = section === "tasks" ? issueTaskRow(item) : operationRecordRow(item);
+  if (section === "tasks") {
+    fields = [...fields, "开始时间", "结束时间"];
+    values = [...values, systemRecordTimestamp(item.started_at), systemRecordTimestamp(item.finished_at)];
+  } else {
+    fields = [...fields, "操作人"];
+    values = [...values, item.operator || "—"];
+  }
+  $("#systemRecordDetailsFields").innerHTML = fields.map((field, i) =>
+    `<dt>${field}</dt><dd>${esc(values[i])}</dd>`).join("");
+  $("#systemRecordDetails").showModal();
+}
+
+function toggleSystemRecordSort() {
+  systemRecordSort = systemRecordSort === "desc" ? "asc" : "desc";
+  turnSystemRecordPage(1);
+}
+
+$("#systemRecordsPageSize").addEventListener("change", event => {
+  systemRecordPageSizes[systemRecordSection] = Number(event.target.value);
+  turnSystemRecordPage(1);
+});
+
+async function loadSystemRecords() {
+  const section = systemRecordSection;
+  const page = systemRecordPages[section];
+  const params = new URLSearchParams({ section, page, page_size: systemRecordPageSizes[section] });
+  if (section === "operations") params.set("sort", systemRecordSort);
+  const pending = params.toString();
+  if (systemRecordRequest?.key === pending) return;
+  const requestState = { key: pending };
+  systemRecordRequest = requestState;
+  const { columns, empty } = systemRecordSections[section];
+  const body = $("#systemRecordsBody");
+  const status = $("#systemRecordsPageInfo");
+  $("#systemRecordsHeading").innerHTML = `<tr>${columns.map(column => {
+    if (column === "操作时间") {
+      const direction = systemRecordSort === "desc" ? "descending" : "ascending";
+      return `<th scope="col" aria-sort="${direction}"><button class="storage-sort-button" type="button" onclick="toggleSystemRecordSort()">${column} <i class="bi bi-sort-${direction === "descending" ? "down" : "up"}" aria-hidden="true"></i></button></th>`;
+    }
+    return column ? `<th scope="col">${column}</th>` : '<th scope="col"><span class="visually-hidden">查看</span></th>';
+  }).join("")}</tr>`;
+  if (!body.childElementCount) {
+    body.innerHTML = `<tr><td colspan="${columns.length}" class="empty-row">读取中…</td></tr>`;
+  }
   try {
-    const ops = await api("/api/operations");
-    $("#operations").innerHTML =
-      ops
-        .map(
-          (x) =>
-            `<div class="operation"><b>${esc(x.action)}</b> ${x.project_name ? "· " + esc(x.project_name) : ""}<span>${esc(x.details || "")}</span><small>${esc(x.created_at)}</small></div>`,
-        )
-        .join("") || '<span class="muted">暂无操作记录</span>';
-  } catch (e) {
-    $("#operations").textContent = `读取操作记录失败：${e.message}`;
+    const records = await api(`/api/system-records?${params}`);
+    if (systemRecordRequest !== requestState) return;
+    systemRecordPages[section] = records.page;
+    visibleSystemRecords = records.items;
+    body.innerHTML = records.items.map((item, index) => {
+      const cells = section === "tasks" ? issueTaskRow(item) : operationRecordRow(item);
+      return `<tr>${cells.map((value, column) => {
+        const icon = column === 0 && section === "operations" ? systemRecordIcon(item.action) : "";
+        return `<td class="${column === 0 ? "system-record-name" : ""}">${icon}${esc(value)}</td>`;
+      }).join("")}<td><button type="button" class="action-link text-nowrap" onclick="viewSystemRecord(${index})"><i class="bi bi-file-earmark-text" aria-hidden="true"></i> 查看</button></td></tr>`;
+    }).join("") || `<tr><td colspan="${columns.length}" class="empty-row">${empty}</td></tr>`;
+    status.textContent = `共 ${records.total} 条记录`;
+    renderSystemRecordPages(records.page, records.pages);
+  } catch (error) {
+    if (systemRecordRequest === requestState) status.textContent = `读取系统记录失败：${error.message}`;
+  } finally {
+    if (systemRecordRequest === requestState) systemRecordRequest = null;
   }
 }
 function card(p) {

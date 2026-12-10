@@ -11,7 +11,7 @@
   <link href="/static/vendor/xterm/xterm.css?v=5.3.0" rel="stylesheet" />
   <link href="/static/vendor/viewerjs/viewer.min.css?v=1.11.7" rel="stylesheet" />
   <link href="/static/vendor/coloris/coloris.min.css?v=0.25.0" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=system-records-table-v1" />
   <link rel="stylesheet" href="/static/home-issues.css" />
   <link rel="stylesheet" href="{{ url_for('issue_management.static', filename='issues.css') }}" />
 </head>
@@ -59,10 +59,10 @@
           <button class="nav-link" data-page="storage" title="日志管理" aria-label="日志管理"
             onclick="showPage('storage')"><span class="nav-icon"><i class="bi bi-device-hdd"
                 aria-hidden="true"></i></span><span class="nav-label">日志管理</span></button>
-          <button class="nav-link" data-page="operations" title="操作记录" aria-label="操作记录"
+          <button class="nav-link" data-page="operations" title="系统记录" aria-label="系统记录"
             onclick="showPage('operations')">
             <span class="nav-icon"><i class="bi bi-clock-history" aria-hidden="true"></i></span><span
-              class="nav-label">操作记录</span>
+              class="nav-label">系统记录</span>
           </button>
         </div>
         <button class="nav-link" data-page="settings" type="button" title="设置" aria-label="设置"
@@ -175,7 +175,7 @@
   <script src="/static/home-issues.js"></script>
   <script src="/static/settings.js?v=unified-sync-v1"></script>
   <script src="/static/project-diagnostic-summary.js?v=2"></script>
-  <script src="/static/app.js?v=unified-issue-sync-v1"></script>
+  <script src="/static/app.js?v=system-records-table-v1"></script>
 </body>
 
 </html>

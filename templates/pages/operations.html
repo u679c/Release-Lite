@@ -1,4 +1,38 @@
-<section class="page-view" id="operations-page">
-  <div class="section-heading page-heading"><button class="btn btn-outline-secondary btn-sm" onclick="refresh()">刷新</button></div>
-  <section class="content-card"><div id="operations"></div></section>
+<section class="page-view" id="operations-page" aria-label="系统记录">
+  <section class="content-card system-records-card">
+    <div class="system-records-tabs" role="group" aria-label="记录分类">
+      <button class="detail-tab active" type="button" data-record-section="operations" aria-pressed="true" onclick="selectSystemRecordSection('operations')">操作记录</button>
+      <button class="detail-tab" type="button" data-record-section="tasks" aria-pressed="false" onclick="selectSystemRecordSection('tasks')">任务队列</button>
+      <div class="section-heading page-heading">
+        <button class="btn btn-outline-secondary btn-sm" type="button" onclick="loadSystemRecords()">刷新</button>
+      </div>
+    </div>
+    <div class="table-responsive system-records-table-wrap">
+      <table class="table align-middle project-table system-records-table mb-0" aria-label="系统记录">
+        <thead id="systemRecordsHeading"></thead>
+        <tbody id="systemRecordsBody"></tbody>
+      </table>
+    </div>
+    <div class="storage-pagination system-records-pagination">
+      <span id="systemRecordsPageInfo" role="status"></span>
+      <div>
+        <select id="systemRecordsPageSize" class="form-select form-select-sm" aria-label="每页记录数">
+          <option value="10">10 条/页</option>
+          <option value="20">20 条/页</option>
+          <option value="30">30 条/页</option>
+          <option value="50">50 条/页</option>
+        </select>
+        <div id="systemRecordsPages" role="group" aria-label="系统记录分页"></div>
+      </div>
+    </div>
+  </section>
+  <dialog id="systemRecordDetails" aria-labelledby="systemRecordDetailsTitle">
+    <section>
+      <header>
+        <h2 id="systemRecordDetailsTitle">记录详情</h2>
+        <form method="dialog"><button type="submit" aria-label="关闭">×</button></form>
+      </header>
+      <dl id="systemRecordDetailsFields" class="system-record-details"></dl>
+    </section>
+  </dialog>
 </section>

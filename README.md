@@ -66,7 +66,7 @@
 | Bug 管理 | Bug 详情 | 查看关联记录、预览图片及视频、打开飞书原记录，创建或打开讨论群 |
 | 运维工具 | 更多 → Tmux 管理 | 查看后台会话、关联项目、窗口数及连接状态，打开终端或关闭会话 |
 | 运维工具 | 更多 → 日志管理 | 按项目和日志类型筛选、按文件大小排序、分页及批量删除日志 |
-| 运维工具 | 更多 → 操作记录 | 查看项目管理、进程启停、代码更新等操作历史 |
+| 运维工具 | 更多 → 系统记录 | 分页查看项目操作历史和需求与 Bug 任务队列记录，默认每页 10 条 |
 | 设置 | 钉住自动分类 | 开启或关闭自动分类，设置触发分类的数量门槛 |
 | 设置 | 自动同步间隔与数据同步范围 | 默认每 5 分钟检查最近两个月的需求与 Bug。间隔可选 1、3、5、10、15、30 分钟或 1 小时 |
 | 设置 | 需求优先级 | 新增、改名、调整颜色和排序，删除未使用的优先级 |
@@ -320,6 +320,7 @@ lark-cli auth status --json --verify
 | `GET` | `/api/storage/logs` | 日志文件筛选、排序和分页 |
 | `POST` | `/api/storage/logs/delete` | 删除 body 中 `names` 指定的受管日志 |
 | `GET` | `/api/operations` | 最近 100 条操作记录 |
+| `GET` | `/api/system-records` | 按 `section=operations\|tasks` 和 `page`、`page_size` 分页读取系统记录，操作记录可按时间排序 |
 | `GET / DELETE` | `/api/tmux/sessions`、`/api/tmux/sessions/<name>` | 列出或关闭受管 tmux 会话 |
 | `POST` | `/webhook/<id>/<secret>` | Git 自动更新入口 |
 | `GET` | `/api/issues/data` | 需求与 bug 数据、统计、筛选选项 |
