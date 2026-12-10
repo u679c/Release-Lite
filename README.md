@@ -1,6 +1,8 @@
-# Release Lite
+# 领航 · Pilotfish
 
-基于 Flask、SQLite 和原生 JavaScript 的轻量发布管理台，在一台服务器上管理项目进程、Git 代码更新、运行日志和 tmux 终端，并提供飞书多维表格的需求与 Bug 工作台。
+> 个人开发工作台，让项目、需求与日常运维井然有序。
+
+Pilotfish 是一款基于 Flask、SQLite 和原生 JavaScript 的自托管个人开发工作台。你可以在同一个 Web 界面管理服务器项目、查看日志与告警、连接 tmux 终端，也可以同步飞书需求与 Bug，跟进待提测事项、待处理 Bug 和本周发布安排。
 
 项目没有前端构建步骤；HTML、CSS 和 JavaScript 直接由 Flask 提供。
 
@@ -276,7 +278,8 @@ lark-cli auth status --json --verify
 │   ├── home-issues.js             # 首页需求与 Bug 关注摘要
 │   ├── home-issues.css            # 首页关注卡片样式
 │   ├── style.css                  # 全局布局与发布管理样式
-│   ├── favicon.png
+│   ├── pilotfish.svg               # 侧栏品牌标记
+│   ├── pilotfish-icon.png          # 浏览器和通知图标
 │   └── vendor/                    # 本地第三方资源及已附带的说明、许可文件
 ├── issue_management/
 │   ├── __init__.py                # Blueprint 与接口错误映射

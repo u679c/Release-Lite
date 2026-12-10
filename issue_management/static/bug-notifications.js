@@ -38,7 +38,7 @@ window.BugNotifications = (() => {
     if (Notification.permission !== "granted") throw new Error("浏览器通知未授权，请在网站设置中允许通知");
     const notification = new Notification(message.title, {
       body: message.body,
-      icon: "/static/favicon.png",
+      icon: "/static/pilotfish-icon.png?v=school-v1",
       tag: message.tag,
     });
     notification.addEventListener("click", () => {

@@ -53,31 +53,32 @@ body {
   padding: 0 10px 28px;
   color: #fff;
   text-decoration: none;
-  font-size: 18px;
-  line-height: 1.1;
 }
-.brand b {
-  font-weight: 500;
-  color: #96b7ff;
-}
-.brand small {
-  display: block;
-  font-size: 11px;
-  color: #8291a8;
-  margin-top: 5px;
-  font-weight: 400;
-  letter-spacing: 0.04em;
+.brand:hover {
+  color: #fff;
 }
 .brand-mark {
-  display: grid;
-  place-items: center;
-  width: 31px;
-  height: 31px;
-  border-radius: 9px;
-  background: linear-gradient(140deg, #4d91ff, #2251b5);
-  font-weight: 800;
-  font-size: 17px;
+  display: block;
+  width: 46px;
+  height: 46px;
+  object-fit: contain;
   flex-shrink: 0;
+  filter: invert(1);
+}
+.brand-name {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.1;
+}
+.brand-name-cn {
+  font-size: 24px;
+  font-weight: 700;
+}
+.brand-name-en {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
 }
 .sidebar .nav {
   gap: 5px;
