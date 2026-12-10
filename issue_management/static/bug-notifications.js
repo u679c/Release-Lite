@@ -69,7 +69,7 @@ window.BugNotifications = (() => {
     let enabled = false;
     let scope = null;
     let seenIds = null;
-    let automaticSyncId = null;
+    let lastSyncId = null;
     try {
       enabled = localStorage.getItem(storageKey) === "1";
     } catch {
@@ -79,7 +79,7 @@ window.BugNotifications = (() => {
     function reset() {
       scope = null;
       seenIds = null;
-      automaticSyncId = null;
+      lastSyncId = null;
     }
 
     function render() {
@@ -137,27 +137,23 @@ window.BugNotifications = (() => {
       });
     }
 
-    function beginSync(syncId, automatic) {
-      automaticSyncId = automatic ? syncId : null;
-    }
-
     function observe(payload, nextScope, sync, allowNotify, onOpen) {
       if (!payload || !sync.ready || sync.stale || sync.syncing || sync.error) return;
       if (scope !== nextScope || seenIds === null) {
         scope = nextScope;
         seenIds = new Set(payload.all_ids);
-        automaticSyncId = null;
+        lastSyncId = payload.sync_id;
         return;
       }
       const records = payload.items.filter((row) => !seenIds.has(row.id));
       for (const id of payload.all_ids) seenIds.add(id);
-      const shouldNotify = enabled && allowNotify && automaticSyncId && automaticSyncId === payload.sync_id;
-      automaticSyncId = null;
+      const shouldNotify = enabled && allowNotify && payload.automatic && payload.sync_id && payload.sync_id !== lastSyncId;
+      lastSyncId = payload.sync_id;
       if (shouldNotify && records.length) notify(records, onOpen);
     }
 
     render();
-    return { beginSync, observe, reset };
+    return { observe, reset };
   }
 
   return { create, show };

@@ -3,6 +3,7 @@
 import hashlib
 import fcntl
 import json
+import logging
 import os
 import re
 import subprocess
@@ -35,6 +36,7 @@ PAGE_SIZE = 30
 VERSION_PAGE_SIZE = 10
 SNAPSHOT_SCHEMA = 8
 RELEASE_CALENDAR_SCHEMA = 1
+logger = logging.getLogger(__name__)
 PARENT_FIELDS = {
     "parent_1": "fldTtcEaOw",
     "parent_3": "fldmBm8Fca",
@@ -222,13 +224,28 @@ class IssueService:
         self.lock = threading.Lock()
         self.attachment_locks = {}
         self.snapshot = None
+        self.snapshot_revision = None
+        self.operation_guard = None
         self.syncing = False
         self.submitting = False
         self.progress = ""
         self.sync_attempts = {}
         self.scheduled_fixes = None
+        self._refresh_snapshot()
+
+    @staticmethod
+    def _file_revision(stat):
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    def _refresh_snapshot(self):
+        # The snapshot is atomically replaced, including by a second server process.
+        path = self.cache_dir / "snapshot.json"
         try:
-            cached = json.loads((self.cache_dir / "snapshot.json").read_text(encoding="utf-8"))
+            if self._file_revision(path.stat()) == self.snapshot_revision:
+                return
+            with path.open(encoding="utf-8") as source:
+                revision = self._file_revision(os.fstat(source.fileno()))
+                cached = json.load(source)
             if not isinstance(cached, dict):
                 return
             if cached.get("schema") == 7 and isinstance(cached.get("date_range"), dict):
@@ -259,6 +276,7 @@ class IssueService:
                     if metadata:
                         metadata["timestamp"] = 0
                 self.snapshot = cached
+                self.snapshot_revision = revision
         except (OSError, ValueError, TypeError):
             pass
 
@@ -266,45 +284,186 @@ class IssueService:
     def _sync_targets(kind):
         return ("requirements", "bugs") if kind == "overview" else (kind,)
 
+    def _try_file_lock(self, name):
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        guard = (self.cache_dir / name).open("a+")
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            guard.close()
+            return None
+        except OSError:
+            guard.close()
+            raise
+        return guard
+
+    def _start_operation(self):
+        if self.syncing or self.submitting:
+            return False
+        self.operation_guard = self._try_file_lock("issue-operation.lock")
+        if self.operation_guard is None:
+            return False
+        self._refresh_snapshot()
+        return True
+
+    def _finish_operation(self):
+        self.operation_guard.close()
+        self.operation_guard = None
+
+    def _start_submission(self, busy_message):
+        with self.lock:
+            if not self._start_operation():
+                raise IssueBusyError(busy_message)
+            self.submitting = True
+
+    def _finish_submission(self):
+        with self.lock:
+            self.submitting = False
+            self._finish_operation()
+
+    def start_auto_sync(self, preferences):
+        threading.Thread(
+            target=self._auto_sync, args=(preferences,), daemon=True, name="issue-auto-sync"
+        ).start()
+
+    def _auto_sync(self, preferences):
+        while True:
+            try:
+                leader = self._try_file_lock("issue-auto-sync.lock")
+                if leader is not None:
+                    with leader:
+                        self._run_auto_sync(preferences)
+            except Exception:
+                logger.exception("Issue auto-sync scheduler failed")
+            time.sleep(5)
+
+    def _run_auto_sync(self, preferences):
+        last_started = {}
+        while True:
+            settings = preferences.access("requirements")
+            enabled = settings["auto_sync_states"]
+            interval = settings["auto_sync_interval_minutes"] * 60
+            for kind in sorted(("bugs", "requirements"), key=lambda kind: last_started.get(kind, 0)):
+                now = time.monotonic()
+                previous = last_started.get(kind)
+                if not enabled[kind] or (previous is not None and now - previous < interval):
+                    continue
+                include_family = settings["filters"].get("include_family") == "1"
+                if self.start_sync(parse_date_range({}), include_family, kind, automatic=True):
+                    last_started[kind] = now
+                    break
+            time.sleep(5)
+
+    @staticmethod
+    def _covers(metadata, date_range):
+        cached = metadata.get("date_range")
+        return bool(
+            cached
+            and cached["created_from"] <= date_range["created_from"]
+            and cached["created_to"] >= date_range["created_to"]
+        )
+
+    def _snapshot_choices(self, kind):
+        manual = self.snapshot or {}
+        automatic = manual.get("automatic", {})
+        return sorted(
+            (manual, automatic),
+            key=lambda snapshot: snapshot.get("table_sync", {}).get(kind, {}).get("timestamp") or 0,
+            reverse=True,
+        )
+
+    def _snapshot_for_range(self, date_range, include_requirement_context):
+        def select(kind):
+            fallback = None
+            choices = self._snapshot_choices(kind)
+            for snapshot in choices:
+                metadata = snapshot.get("table_sync", {}).get(kind, {})
+                if self._covers(metadata, date_range) and (
+                    kind == "bugs" or not include_requirement_context or metadata.get("context_complete")
+                ):
+                    return snapshot
+                cached = metadata.get("date_range")
+                if fallback is None and cached and (
+                    cached["created_from"] <= date_range["created_to"]
+                    and date_range["created_from"] <= cached["created_to"]
+                ):
+                    fallback = snapshot
+            return fallback if fallback is not None else choices[0]
+
+        selected = {kind: select(kind) for kind in ("requirements", "bugs")}
+        requirements = selected["requirements"]
+        release_calendar = self._snapshot_choices("requirements")[0]
+        return {
+            "requirements": requirements.get("requirements", []),
+            "requirement_context": requirements.get("requirement_context", []),
+            "bugs": selected["bugs"].get("bugs", []),
+            "release_requirements": release_calendar.get("release_requirements", []),
+            "release_week_start": release_calendar.get("release_week_start"),
+            "release_calendar_schema": release_calendar.get("release_calendar_schema"),
+            "table_sync": {
+                kind: snapshot.get("table_sync", {}).get(kind, {})
+                for kind, snapshot in selected.items()
+            },
+        }
+
     def status(self, date_range, include_requirement_context=False, kind="overview"):
         with self.lock:
-            return self._status(date_range, include_requirement_context, kind)
+            self._refresh_snapshot()
+            snapshot = self._snapshot_for_range(date_range, include_requirement_context)
+            return self._status(snapshot, date_range, include_requirement_context, kind)
 
-    def _status(self, date_range, include_requirement_context=False, kind="overview"):
-        metadata = (self.snapshot or {}).get("table_sync", {})
+    def _status(self, snapshot, date_range, include_requirement_context, kind):
+        metadata = snapshot["table_sync"]
         targets = self._sync_targets(kind)
-        ready = all(metadata.get(target, {}).get("date_range") == date_range for target in targets)
+        ready = all(self._covers(metadata[target], date_range) for target in targets)
         if include_requirement_context:
             ready = ready and bool(metadata.get("requirements", {}).get("context_complete"))
-        attempt = self.sync_attempts.get(kind, {})
+        attempt = max(
+            (
+                attempt for (scope, automatic), attempt in self.sync_attempts.items()
+                if scope in (kind, "overview") or kind == "overview"
+                if (self._covers(attempt, date_range) if automatic else attempt["date_range"] == date_range)
+            ),
+            key=lambda attempt: attempt["at"],
+            default={},
+        )
         stamps = [metadata.get(target, {}).get("updated_at") for target in targets]
+        last_success = min(metadata[target].get("timestamp") or 0 for target in targets)
+        remote_busy = False
+        if not (self.syncing or self.submitting):
+            guard = self._try_file_lock("issue-operation.lock")
+            remote_busy = guard is None
+            if guard is not None:
+                guard.close()
         return {
             "ready": ready,
-            "syncing": self.syncing,
+            "syncing": self.syncing or remote_busy,
             "submitting": self.submitting,
-            "error": attempt.get("error", "") if attempt.get("date_range") == date_range else "",
-            "progress": self.progress,
+            "error": attempt.get("error", "") if attempt.get("at", 0) > last_success else "",
+            "progress": "正在同步或更新数据…" if remote_busy else self.progress,
             "updated_at": min(stamps) if ready and all(stamps) else None,
             "date_range": date_range,
+            "revision": "-".join(map(str, self.snapshot_revision)) if self.snapshot_revision else "",
         }
 
     def start_sync(
-        self, date_range, include_requirement_context=False, kind="overview"
+        self, date_range, include_requirement_context=False, kind="overview", *, automatic=False
     ):
         with self.lock:
-            if self.syncing or self.submitting:
+            if not self._start_operation():
                 return
-            metadata = (self.snapshot or {}).get("table_sync", {})
+            snapshot = self._snapshot_for_range(date_range, False)
+            metadata = snapshot["table_sync"]
             targets = self._sync_targets(kind)
             requirement_meta = metadata.get("requirements", {})
-            has_context = requirement_meta.get("date_range") == date_range and requirement_meta.get(
+            has_context = self._covers(requirement_meta, date_range) and requirement_meta.get(
                 "context_complete"
             )
             include_requirement_context = "requirements" in targets and (
                 include_requirement_context or bool(has_context)
             )
             self.syncing = True
-            self.sync_attempts[kind] = {
+            self.sync_attempts[kind, automatic] = {
                 "at": time.time(),
                 "date_range": dict(date_range),
                 "context": include_requirement_context,
@@ -312,27 +471,49 @@ class IssueService:
             }
             self.progress = "同步中…"
             sync_id = uuid.uuid4().hex
-        threading.Thread(
-            target=self._sync,
-            args=(dict(date_range), include_requirement_context, kind, sync_id),
-            daemon=True,
-            name="issue-sync",
-        ).start()
+        try:
+            threading.Thread(
+                target=self._sync,
+                args=(dict(date_range), include_requirement_context, kind, sync_id, automatic),
+                daemon=True,
+                name="issue-sync",
+            ).start()
+        except RuntimeError:
+            with self.lock:
+                self.syncing = False
+                self._finish_operation()
+            raise
         return sync_id
 
     def _invalidate_snapshot(self, kind):
         # Called while holding self.lock after an uncertain remote update.
         if self.snapshot is not None:
-            metadata = self.snapshot.get("table_sync", {})
-            self.snapshot = {
-                **self.snapshot,
-                "table_sync": {
-                    target: {**value, "timestamp": 0} if target == kind else value
-                    for target, value in metadata.items()
-                },
-            }
+            def invalidate(snapshot):
+                return {
+                    **snapshot,
+                    "table_sync": {
+                        target: {**value, "timestamp": 0} if target == kind else value
+                        for target, value in snapshot.get("table_sync", {}).items()
+                    },
+                }
+
+            self.snapshot = invalidate(self.snapshot)
+            if "automatic" in self.snapshot:
+                self.snapshot["automatic"] = invalidate(self.snapshot["automatic"])
         for scope in (kind, "overview"):
-            self.sync_attempts.pop(scope, None)
+            self.sync_attempts.pop((scope, False), None)
+            self.sync_attempts.pop((scope, True), None)
+
+    def _cached_records(self, kind):
+        self._refresh_snapshot()
+        records = {}
+        for snapshot in self._snapshot_choices(kind):
+            rows = snapshot.get(kind, [])
+            if kind == "requirements":
+                rows = rows + snapshot.get("requirement_context", [])
+            for row in rows:
+                records.setdefault(row["id"], row)
+        return records
 
     def _run(self, arguments, cwd, domain="base", identity="user"):
         operation = (
@@ -407,10 +588,7 @@ class IssueService:
     def attachment(self, record_id, file_token):
         # Only serve files belonging to a bug in the current snapshot.
         with self.lock:
-            row = next(
-                (row for row in (self.snapshot or {}).get("bugs", []) if row["id"] == record_id),
-                None,
-            )
+            row = self._cached_records("bugs").get(record_id)
             attachment = next(
                 (
                     item
@@ -689,12 +867,18 @@ class IssueService:
             if self.snapshot is None:
                 return ""
             keys = ("requirements", "requirement_context") if kind == "requirements" else ("bugs",)
-            snapshot = {**self.snapshot}
-            for key in keys:
-                snapshot[key] = [
-                    {**row, **fields} if row["id"] in record_ids else row
-                    for row in snapshot[key]
-                ]
+            def update(snapshot):
+                return {
+                    **snapshot,
+                    **{
+                        key: [{**row, **fields} if row["id"] in record_ids else row for row in snapshot.get(key, [])]
+                        for key in keys
+                    },
+                }
+
+            snapshot = update(self.snapshot)
+            if "automatic" in snapshot:
+                snapshot["automatic"] = update(snapshot["automatic"])
             self.snapshot = snapshot
             try:
                 self._write_snapshot(snapshot)
@@ -731,10 +915,7 @@ class IssueService:
                 )
             expected[record_id] = record["expected_status"]
         record_ids = list(expected)
-        with self.lock:
-            if self.syncing or self.submitting:
-                raise IssueBusyError("正在同步数据或更新状态，请稍后重试。")
-            self.submitting = True
+        self._start_submission("正在同步数据或更新状态，请稍后重试。")
         write_attempted = False
         try:
             with tempfile.TemporaryDirectory(prefix="release-lite-submit-") as directory:
@@ -803,8 +984,7 @@ class IssueService:
                 ) from exc
             raise SyncError(str(exc)) from exc
         finally:
-            with self.lock:
-                self.submitting = False
+            self._finish_submission()
 
     @staticmethod
     def _discussion_chat(row):
@@ -1002,10 +1182,7 @@ class IssueService:
     def _create_discussion(self, kind, record_id, member_fields):
         label = "父需求" if kind == "requirements" else "bug"
         validate_record_id(record_id, label)
-        with self.lock:
-            if self.syncing or self.submitting:
-                raise IssueBusyError("数据处理中，请稍后重试")
-            self.submitting = True
+        self._start_submission("数据处理中，请稍后重试")
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             # A process lock prevents concurrent creation without storing recovery state.
@@ -1166,8 +1343,7 @@ class IssueService:
         except OSError as exc:
             raise SyncError("群聊处理失败，请先在飞书确认群聊并同步后重试") from exc
         finally:
-            with self.lock:
-                self.submitting = False
+            self._finish_submission()
 
     def update_bug_status(self, record_id, status, expected_status):
         result = self.update_bug_statuses(
@@ -1203,10 +1379,7 @@ class IssueService:
                 raise ValueError("Bug 状态缺失，请刷新后重试")
             expected[record_id] = record["expected_status"]
         record_ids = list(expected)
-        with self.lock:
-            if self.syncing or self.submitting:
-                raise IssueBusyError("数据处理中，请稍后重试")
-            self.submitting = True
+        self._start_submission("数据处理中，请稍后重试")
         write_attempted = False
         try:
             with tempfile.TemporaryDirectory(prefix="release-lite-bug-status-") as directory:
@@ -1269,10 +1442,9 @@ class IssueService:
                 ) from exc
             raise SyncError(str(exc)) from exc
         finally:
-            with self.lock:
-                self.submitting = False
+            self._finish_submission()
 
-    def _sync(self, date_range, include_requirement_context=False, kind="overview", sync_id=""):
+    def _sync(self, date_range, include_requirement_context, kind, sync_id, automatic):
         try:
             targets = self._sync_targets(kind)
             table_names = (*targets, "projects", "versions") if "bugs" in targets else targets
@@ -1313,14 +1485,17 @@ class IssueService:
                 "updated_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
                 "context_complete": include_requirement_context,
                 "sync_id": sync_id,
+                "automatic": automatic,
             }
             with self.lock:
-                previous = self.snapshot or {
+                existing = self.snapshot or {
+                    "schema": SNAPSHOT_SCHEMA,
                     "requirements": [],
                     "bugs": [],
                     "requirement_context": [],
                     "table_sync": {},
                 }
+                previous = existing.get("automatic", {"table_sync": {}}) if automatic else existing
                 snapshot = {
                     **previous,
                     **refreshed,
@@ -1337,17 +1512,19 @@ class IssueService:
                     snapshot["requirement_context"] = [
                         self._normalize("requirements", row, projects, versions) for row in context
                     ]
+                if automatic:
+                    snapshot = {**existing, "automatic": snapshot}
                 self._write_snapshot(snapshot)
                 self.snapshot = snapshot
-                for scope, attempt in self.sync_attempts.items():
-                    if attempt.get("date_range") == date_range and set(
+                for (scope, _), attempt in self.sync_attempts.items():
+                    if self._covers(metadata, attempt["date_range"]) and set(
                         self._sync_targets(scope)
                     ).issubset(targets):
                         attempt["error"] = ""
                 self.progress = "同步完成"
         except (OSError, ValueError, KeyError, TypeError, SyncError) as exc:
             with self.lock:
-                self.sync_attempts.setdefault(kind, {})["error"] = (
+                self.sync_attempts[kind, automatic]["error"] = (
                     str(exc)
                     if isinstance(exc, SyncError)
                     else "同步失败，请重试"
@@ -1356,6 +1533,7 @@ class IssueService:
         finally:
             with self.lock:
                 self.syncing = False
+                self._finish_operation()
 
     @staticmethod
     def _normalize(kind, row, projects, versions):
@@ -1431,8 +1609,7 @@ class IssueService:
     def set_requirement_priority(self, record_id, priority):
         validate_record_id(record_id, "需求")
         with self.lock:
-            snapshot = self.snapshot or {}
-            records = snapshot.get("requirements", []) + snapshot.get("requirement_context", [])
+            records = list(self._cached_records("requirements").values())
         try:
             return self.requirement_priorities.set_priority(records, record_id, priority)
         except OSError as exc:
@@ -1691,19 +1868,14 @@ class IssueService:
         conditions = normalize_conditions(filters.get("condition_filter"))
         scope, test_date = parse_dashboard_filters(filters)
         with self.lock:
-            snapshot = self.snapshot or {"requirements": [], "bugs": [], "requirement_context": []}
-            ready = self._status(date_range, kind="overview")["ready"]
+            self._refresh_snapshot()
+            snapshot = self._snapshot_for_range(date_range, include_family)
         snapshot = self._with_local_priorities(snapshot)
         today = datetime.now(SHANGHAI).date()
-        rows = snapshot["requirements"] + snapshot["bugs"]
-        if not ready:
-            rows = [
-                row
-                for row in rows
-                if date_range["created_from"]
-                <= (row.get("created_at") or "")[:10]
-                <= date_range["created_to"]
-            ]
+        rows = [
+            row for row in snapshot["requirements"] + snapshot["bugs"]
+            if date_range["created_from"] <= (row.get("created_at") or "")[:10] <= date_range["created_to"]
+        ]
         rows = [
             dict(row, pending=self._pending(row), overdue=self._overdue(row, today.isoformat()))
             for row in rows
@@ -1751,7 +1923,7 @@ class IssueService:
         )
         return result
 
-    def query(self, kind, filters, page):
+    def query(self, kind, filters, page, *, status_only=False):
         date_range = parse_date_range(filters)
         sort_by, sort_order = requirement_sort(filters)
         condition_filter = normalize_conditions(filters.get("condition_filter"), kind=kind)
@@ -1760,11 +1932,13 @@ class IssueService:
         if kind == "bugs" and bug_stage not in BUG_STAGES:
             raise ValueError("Bug 处理阶段无效")
         include_family = kind == "requirements" and filters.get("include_family") == "1"
-        # Page reads never start a remote sync; only the explicit sync endpoint does.
+        # Page reads use the latest saved snapshot, including another process's writes.
         with self.lock:
-            snapshot, status = self.snapshot, self._status(date_range, include_family, kind)
-            if not status["ready"] and snapshot is not None and filters.get("allow_stale") == "1":
-                metadata = snapshot.get("table_sync", {})
+            self._refresh_snapshot()
+            snapshot = self._snapshot_for_range(date_range, include_family)
+            status = self._status(snapshot, date_range, include_family, kind)
+            if not status["ready"] and filters.get("allow_stale") == "1":
+                metadata = snapshot["table_sync"]
                 targets = self._sync_targets(kind)
                 if all(metadata.get(target, {}).get("date_range") for target in targets):
                     stamps = [metadata[target].get("updated_at") for target in targets]
@@ -1777,23 +1951,18 @@ class IssueService:
                             target: metadata[target]["date_range"] for target in targets
                         },
                     }
-        if not status["ready"]:
+        if status_only or not status["ready"]:
             return {"sync": status}
         snapshot = self._with_local_priorities(snapshot)
         today = datetime.now(SHANGHAI).date().isoformat()
         all_rows = snapshot["requirements"] + snapshot["bugs"]
-        selected = all_rows if kind == "overview" else snapshot[kind]
-        if status.get("stale"):
-            selected = [
-                row
-                for row in selected
-                if date_range["created_from"]
-                <= (row.get("created_at") or "")[:10]
-                <= date_range["created_to"]
-            ]
+        option_rows = [
+            row for row in (all_rows if kind == "overview" else snapshot[kind])
+            if date_range["created_from"] <= (row.get("created_at") or "")[:10] <= date_range["created_to"]
+        ]
         selected = [
             dict(row, pending=self._pending(row), overdue=self._overdue(row, today))
-            for row in selected
+            for row in option_rows
         ]
         selected = self._filter_query_records(
             selected, filters, today, condition_filter, dashboard_scope, test_date, kind=kind
@@ -1834,7 +2003,6 @@ class IssueService:
                 )
             return [{"name": name, "count": count} for name, count in counter.most_common()]
 
-        option_rows = all_rows if kind == "overview" else snapshot[kind]
         options = self._query_options(option_rows, kind, snapshot["requirement_priorities"])
         selected.sort(key=lambda row: (row.get("created_at") or "", row["id"]), reverse=True)
         matched_total = len(selected)
@@ -1901,6 +2069,7 @@ class IssueService:
             "bug_stages": bug_stages,
             "bug_notifications": {
                 "sync_id": snapshot.get("table_sync", {}).get("bugs", {}).get("sync_id", ""),
+                "automatic": snapshot["table_sync"]["bugs"].get("automatic", False),
                 "all_ids": [row["id"] for row in snapshot["bugs"]],
                 "items": [{"id": row["id"], "title": row["title"]} for row in bugs],
             }

@@ -16,11 +16,13 @@ blueprint = Blueprint(
 
 def init_app(app, data_dir):
     service = IssueService(data_dir / "issues")
+    preferences = PreferenceStore(data_dir / "issues")
     service.scheduled_fixes = ScheduledBugFixes(service)
     app.extensions["issue_management"] = service
-    app.extensions["issue_preferences"] = PreferenceStore(data_dir / "issues")
+    app.extensions["issue_preferences"] = preferences
     app.register_blueprint(blueprint)
     service.scheduled_fixes.start()
+    service.start_auto_sync(preferences)
 
 
 def json_payload(error):
@@ -86,7 +88,9 @@ def issue_data():
         page = max(1, int(request.args.get("page", 1)))
     except ValueError:
         return jsonify(error="页码必须是整数"), 400
-    return jsonify(service.query(kind, request.args, page))
+    return uncached_json(
+        service.query(kind, request.args, page, status_only=request.args.get("status_only") == "1")
+    )
 
 
 @blueprint.post("/api/issues/sync")
@@ -101,6 +105,8 @@ def issue_sync():
     sync_id = service.start_sync(
         date_range, include_requirement_context=include_family, kind=kind
     )
+    if not sync_id:
+        raise IssueBusyError("正在同步或更新数据，请稍后重试")
     return jsonify({**service.status(date_range, include_family, kind), "sync_id": sync_id})
 
 
@@ -219,6 +225,17 @@ def bug_attachment(record_id, file_token):
         return response
     except FileNotFoundError as exc:
         return uncached_json(error=str(exc)), 404
+
+
+@blueprint.route("/api/issues/auto-sync-settings", methods=["GET", "PUT"])
+def issue_auto_sync_settings():
+    payload = json_payload("自动同步设置格式不正确") if request.method == "PUT" else None
+    try:
+        return uncached_json(
+            current_app.extensions["issue_preferences"].auto_sync_configuration(payload)
+        )
+    except OSError:
+        return jsonify(error="自动同步设置读取或保存失败，请重试"), 503
 
 
 @blueprint.route("/api/issues/preferences/<kind>", methods=["GET", "PUT", "PATCH"])

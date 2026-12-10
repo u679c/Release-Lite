@@ -1,5 +1,56 @@
-/* Local requirement priority configuration. Changes are committed on Save. */
-(() => {
+window.ReleaseLiteSettings = (() => {
+  const autoSyncInterval = document.querySelector("#issueAutoSyncInterval");
+  const autoSyncStatus = document.querySelector("#issueAutoSyncIntervalStatus");
+  const autoSyncSettingsUrl = "/api/issues/auto-sync-settings";
+  let autoSyncBusy = false;
+  let savedInterval = "";
+
+  function setAutoSyncStatus(message = "", failed = false) {
+    autoSyncStatus.textContent = message;
+    autoSyncStatus.classList.toggle("text-danger", failed);
+  }
+  async function loadAutoSyncInterval() {
+    if (autoSyncBusy) return;
+    autoSyncBusy = true;
+    autoSyncInterval.disabled = true;
+    setAutoSyncStatus("读取中…");
+    try {
+      const settings = await ReleaseLite.request(autoSyncSettingsUrl);
+      autoSyncInterval.replaceChildren(...settings.interval_options.map(minutes =>
+        new Option(minutes === 60 ? "1 小时" : `${minutes} 分钟`, minutes)
+      ));
+      savedInterval = String(settings.interval_minutes);
+      autoSyncInterval.value = savedInterval;
+      setAutoSyncStatus();
+    } catch (error) {
+      setAutoSyncStatus(`读取失败：${error.message}`, true);
+    } finally {
+      autoSyncInterval.disabled = !savedInterval;
+      autoSyncBusy = false;
+    }
+  }
+  autoSyncInterval.addEventListener("change", async () => {
+    if (autoSyncBusy) return;
+    autoSyncBusy = true;
+    autoSyncInterval.disabled = true;
+    setAutoSyncStatus("保存中…");
+    try {
+      const settings = await ReleaseLite.request(autoSyncSettingsUrl, {
+        method: "PUT",
+        body: JSON.stringify({ interval_minutes: Number(autoSyncInterval.value) }),
+      });
+      savedInterval = String(settings.interval_minutes);
+      setAutoSyncStatus("已保存");
+    } catch (error) {
+      setAutoSyncStatus(`保存失败：${error.message}`, true);
+    } finally {
+      autoSyncInterval.value = savedInterval;
+      autoSyncInterval.disabled = false;
+      autoSyncBusy = false;
+    }
+  });
+
+  // Requirement priority changes are committed on Save.
   const dialog = document.querySelector("#requirementPrioritiesDialog");
   const list = dialog.querySelector("#requirementPriorityList");
   const message = dialog.querySelector("#requirementPriorityMessage");
@@ -215,4 +266,5 @@
       setBusy(false);
     }
   });
+  return { loadAutoSyncInterval };
 })();

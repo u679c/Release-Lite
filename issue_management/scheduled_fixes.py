@@ -67,10 +67,7 @@ class ScheduledBugFixes:
             with self.service.lock:
                 if self.service.syncing or self.service.submitting:
                     raise IssueBusyError("数据处理中，请稍后重试")
-                row = next(
-                    (row for row in (self.service.snapshot or {}).get("bugs", [])
-                     if row["id"] == record_id), None
-                )
+                row = self.service._cached_records("bugs").get(record_id)
                 if row is None:
                     raise ValueError("Bug 不存在，请同步后重试")
                 if row["status"] != expected_status:

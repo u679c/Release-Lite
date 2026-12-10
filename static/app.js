@@ -88,6 +88,7 @@ function activatePage(page) {
   if (page === "storage") setTimeout(loadStorageLogs, 0);
   if (page === "operations") loadOperations();
   if (page === "overview") HomeIssues.refresh();
+  if (page === "settings") window.ReleaseLiteSettings?.loadAutoSyncInterval();
 }
 function navigate(route) {
   clearTimeout(sidebarMenuClickTimer);

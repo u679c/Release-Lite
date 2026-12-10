@@ -16,16 +16,14 @@ window.IssueManagement = (() => {
   const bugNotifications = BugNotifications.create(notificationControl, () => {
     if (data) observeBugNotifications(data);
   });
-  const autoSyncInterval = 60 * 1000;
   const autoSyncSettings = {
     overview: false,
     requirements: false,
     bugs: false
   };
-  let autoSyncTimer = null,
-    syncRequestPending = false;
-  let filterSyncPending = false,
-    latestSyncStatus = null;
+  let syncRequestPending = false;
+  let latestSyncStatus = null;
+  let snapshotStatusPending = false;
   let kind = "overview",
     filters = {},
     page = 1,
@@ -50,7 +48,6 @@ window.IssueManagement = (() => {
     searchSavePending = false,
     openSequence = 0;
   let usingUrlFilters = false;
-  let allowStaleCache = false;
   let overviewParameters = "";
   let selectedBugId = "",
     restoringBugId = "",
@@ -225,7 +222,7 @@ window.IssueManagement = (() => {
     dropdownControls.refresh();
     page = 1;
     savePreferences();
-    load(true);
+    load();
   }
   );
   const date = value => value ? escape(value.slice(0, 10)) : "";
@@ -359,25 +356,6 @@ window.IssueManagement = (() => {
     autoSyncControl.indeterminate = kind === "overview" && autoSyncSettings.requirements !== autoSyncSettings.bugs;
     autoSyncControl.setAttribute("aria-checked", autoSyncControl.indeterminate ? "mixed" : String(autoSyncControl.checked));
   }
-  function scheduleAutoSync() {
-    clearTimeout(autoSyncTimer);
-    autoSyncTimer = null;
-    if (!autoSyncSettings[kind]) return;
-    const target = kind,
-      opening = openSequence;
-    autoSyncTimer = setTimeout(
-      async () => {
-      autoSyncTimer = null;
-      if (kind !== target || opening !== openSequence || !autoSyncSettings[target]) return;
-      try {
-        await syncData(true);
-      } finally {
-        if (kind === target && opening === openSequence && autoSyncSettings[target]) scheduleAutoSync();
-      }
-    },
-      autoSyncInterval
-    );
-  }
   function setStatus(sync) {
     latestSyncStatus = sync;
     form.elements.created_to.readOnly = filters.date_to_today === "1";
@@ -410,7 +388,7 @@ window.IssueManagement = (() => {
     }
     if (kind === "bugs") parameters.set("bug_stage", bugStage);
     const scope = `${kind}?${parameters}`;
-    bugNotifications.observe(result.bug_notifications, scope, result.sync, autoSyncSettings[kind], (id) => {
+    bugNotifications.observe(result.bug_notifications, scope, result.sync, autoSyncSettings.bugs, (id) => {
       const target = id ? new URLSearchParams({
         created_from: parameters.get("created_from"),
         created_to: parameters.get("created_to"),
@@ -421,12 +399,42 @@ window.IssueManagement = (() => {
       navigate(`bugs?${target}`);
     });
   }
-  function flushFilterSync() {
-    if (!filterSyncPending || !latestSyncStatus || latestSyncStatus.syncing || latestSyncStatus.submitting || syncRequestPending || form.inert || submittingRequirements.size || submittingBug || creatingDiscussion || root.getAttribute("aria-busy") === "true" || !root.classList.contains("active")) return;
-    if (!form.checkValidity() || filters.created_from > filters.created_to) return;
-    filterSyncPending = false;
-    syncData(false, true);
+  function syncParameters() {
+    return new URLSearchParams({
+      kind,
+      created_from: filters.created_from || "",
+      created_to: filters.created_to || "",
+      date_to_today: filters.date_to_today || "0",
+      include_family: kind === "requirements" ? filters.include_family || "0" : "0",
+    });
   }
+  function canCheckSnapshot() {
+    return root.classList.contains("active") && root.getAttribute("aria-busy") !== "true" &&
+      !form.inert && !syncRequestPending && !submittingRequirements.size && !submittingBug &&
+      !creatingDiscussion && form.checkValidity() && !(filters.created_from > filters.created_to);
+  }
+  async function checkSnapshot() {
+    if (snapshotStatusPending || !canCheckSnapshot()) return;
+    const current = sequence;
+    const parameters = syncParameters();
+    parameters.set("status_only", "1");
+    parameters.set("allow_stale", "1");
+    snapshotStatusPending = true;
+    try {
+      const { sync } = await request("/api/issues/data?" + parameters);
+      if (current !== sequence || !canCheckSnapshot()) return;
+      const fields = ["revision", "ready", "stale", "error", "syncing", "submitting", "date_range"];
+      if (fields.some(field => JSON.stringify(sync[field]) !== JSON.stringify(latestSyncStatus?.[field]))) await load();
+    } catch (error) {
+      console.error(error);
+    } finally {
+      snapshotStatusPending = false;
+    }
+  }
+  setInterval(checkSnapshot, 10000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkSnapshot();
+  });
   function currentBugCountScope() {
     return JSON.stringify([bugStage, filters, conditionFilter]);
   }
@@ -434,11 +442,7 @@ window.IssueManagement = (() => {
     bugCountScope = scope;
     ReleaseLite.setCountBadge(bugMenuCount, count, labels.bugs, "记录");
   }
-  async function load(syncFilters = false) {
-    if (syncFilters === true) {
-      filterSyncPending = true;
-      bugNotifications.beginSync(null, false);
-    }
+  async function load() {
     clearTimeout(poll);
     const current = ++sequence;
     const countScope = kind === "bugs" ? currentBugCountScope() : "";
@@ -462,13 +466,12 @@ window.IssueManagement = (() => {
     root.setAttribute("aria-busy", "true");
     renderBugSelection();
     renderRequirementSelection();
-    let receivedStatus = false;
     try {
       const parameters = new URLSearchParams({
         kind,
         page
       });
-      if (allowStaleCache) parameters.set("allow_stale", "1");
+      parameters.set("allow_stale", "1");
       if (kind === "bugs") parameters.set("bug_stage", bugStage);
       if (kind === "bugs" && restoringBugId) parameters.set("active_bug", restoringBugId);
       for (const [key, value] of Object.entries(filters)) {
@@ -481,10 +484,8 @@ window.IssueManagement = (() => {
       if (current !== sequence) return;
       const matchesBugCountScope = countScope && countScope === currentBugCountScope();
       setStatus(result.sync);
-      receivedStatus = true;
       if (kind === "overview") overviewParameters = currentOverviewParameters();
       if (result.sync.ready) {
-        if (!result.sync.stale) allowStaleCache = false;
         if (kind === "bugs" && !preserveBugStage && bugStage !== "all" && !(result.bug_stages[bugStage] > 0)) {
           bugStage = "all";
           page = 1;
@@ -510,9 +511,14 @@ window.IssueManagement = (() => {
         if (matchesBugCountScope) setBugMenuCount(0);
         find("#issueContent").hidden = true;
       }
-      if (result.sync.syncing || result.sync.submitting) poll = setTimeout(load, 1000);
+      if (result.sync.syncing || result.sync.submitting) {
+        poll = setTimeout(() => {
+          if (canCheckSnapshot()) load();
+        }, 1000);
+      }
     } catch (error) {
       if (current !== sequence) return;
+      latestSyncStatus = null;
       find("#issueSyncStatus").textContent = `加载失败：${error.message}`;
       find("#issueSyncStatus").classList.add("issue-sync-error");
       find("#issueSyncButton").disabled = false;
@@ -522,7 +528,6 @@ window.IssueManagement = (() => {
         root.setAttribute("aria-busy", "false");
         renderBugSelection();
         renderRequirementSelection();
-        if (receivedStatus) flushFilterSync();
       }
     }
   }
@@ -1381,7 +1386,6 @@ window.IssueManagement = (() => {
     if (nextKind === "bugs") setBugMenuCount(0);
     closeFixPopover();
     fixLastPoll = 0;
-    filterSyncPending = false;
     latestSyncStatus = null;
     if (kind === "overview" && filters.created_from && filters.created_to) {
       overviewParameters = currentOverviewParameters();
@@ -1389,8 +1393,6 @@ window.IssueManagement = (() => {
     attachmentViewer?.destroy();
     attachmentViewer = null;
     autoSyncControl.disabled = true;
-    clearTimeout(autoSyncTimer);
-    autoSyncTimer = null;
     finishWorkspaceResize();
     const opening = ++openSequence;
     ++sequence;
@@ -1415,7 +1417,6 @@ window.IssueManagement = (() => {
     if (projectBindingDialog.open) projectBindingDialog.close();
     bugNotifications.reset();
     notificationControl.hidden = kind === "requirements";
-    allowStaleCache = true;
     renderAutoSyncControl();
     selectedBugId = nextKind === "bugs" ? parameters.get("active_bug") || "" : "";
     restoringBugId = selectedBugId;
@@ -1548,7 +1549,6 @@ window.IssueManagement = (() => {
     if (kind === "requirements") loadProjectBindings(opening);
     find("#issueSyncButton").disabled = false;
     load();
-    scheduleAutoSync();
   }
   function jump(target, changes, resetFilters = false) {
     const jumpFilters = resetFilters ? {
@@ -1751,12 +1751,11 @@ window.IssueManagement = (() => {
     if (event.target.name === "date_to_today") form.elements.created_to.readOnly = event.target.checked;
     if (["sort_by", "sort_order"].includes(event.target.name)) collapsedVersions.clear();
     if (["created_from", "created_to"].includes(event.target.name)) {
-      allowStaleCache = false;
       data = null;
       find("#issueContent").hidden = true;
     } else savePreferences();
     page = 1;
-    load(true);
+    load();
   }
   );
   form.elements.q.addEventListener(
@@ -1774,14 +1773,13 @@ window.IssueManagement = (() => {
       searchSavePending = false;
       page = 1;
       savePreferences();
-      load(true);
+      load();
     }, 300);
   }
   );
   find("#issueRecentDates").addEventListener(
     "click",
     () => {
-    allowStaleCache = false;
     delete filters.created_from;
     delete filters.created_to;
     form.elements.created_from.value = "";
@@ -1789,13 +1787,12 @@ window.IssueManagement = (() => {
     data = null;
     find("#issueContent").hidden = true;
     page = 1;
-    load(true);
+    load();
   }
   );
   find("#issueReset").addEventListener(
     "click",
     () => {
-    allowStaleCache = false;
     clearTimeout(searchTimer);
     searchSavePending = false;
     filters = {};
@@ -1815,7 +1812,7 @@ window.IssueManagement = (() => {
     dropdownControls.refresh();
     renderProjectOptions();
     savePreferences();
-    load(true);
+    load();
   }
   );
   find("#issuePrevious").addEventListener("click", () => {
@@ -1840,38 +1837,24 @@ window.IssueManagement = (() => {
     find("#issueFilterDialog").close();
   }
   );
-  async function syncData(automatic = false, filterChange = false) {
+  async function syncData() {
     if (syncRequestPending || form.inert || submittingRequirements.size || submittingBug || creatingDiscussion) return;
-    if (automatic && (find("#issueSyncButton").disabled || root.getAttribute("aria-busy") === "true")) return;
     if (!form.checkValidity() || filters.created_from > filters.created_to) {
-      if (automatic) return;
       if (!find("#issueFilterDialog").open) find("#issueFilterDialog").showModal();
       form.reportValidity();
       return load();
     }
-    const current = sequence,
-      opening = openSequence;
-    let syncRequested = false;
-    bugNotifications.beginSync(null, false);
+    const current = sequence;
     syncRequestPending = true;
     find("#issueSyncButton").disabled = true;
     try {
       const result = await request(
-        "/api/issues/sync?" + new URLSearchParams({
-        kind,
-        created_from: filters.created_from,
-        created_to: filters.created_to,
-        date_to_today: filters.date_to_today || "0",
-        include_family: kind === "requirements" ? filters.include_family || "0" : "0"
-      }),
+        "/api/issues/sync?" + syncParameters(),
         {
         method: "POST"
       }
       );
-      syncRequested = true;
-      if (filterChange && opening === openSequence && !result.sync_id) filterSyncPending = true;
       if (current !== sequence) return;
-      bugNotifications.beginSync(result.sync_id, automatic);
       setStatus(result);
       await load();
     } catch (error) {
@@ -1881,7 +1864,6 @@ window.IssueManagement = (() => {
       find("#issueSyncButton").disabled = false;
     } finally {
       syncRequestPending = false;
-      if (syncRequested && opening === openSequence) flushFilterSync();
     }
   }
   find("#issueSyncButton").addEventListener("click", () => syncData());
@@ -1895,8 +1877,6 @@ window.IssueManagement = (() => {
       },
       enabled = autoSyncControl.checked;
     autoSyncControl.disabled = true;
-    clearTimeout(autoSyncTimer);
-    autoSyncTimer = null;
     preferenceQueue = preferenceQueue.then(async () => {
       const saved = await request(
           `/api/issues/preferences/${target}`,
@@ -1921,7 +1901,6 @@ window.IssueManagement = (() => {
     }).finally(() => {
       if (opening === openSequence && kind === target) {
         autoSyncControl.disabled = false;
-        scheduleAutoSync();
       }
     });
   }
@@ -2068,7 +2047,7 @@ window.IssueManagement = (() => {
       page = 1;
       selectedBugId = "";
       find("#issueBugActionStatus").textContent = "";
-      return load(true);
+      return load();
     }
     if (button.hasAttribute("data-toggle-requirement")) {
       const id = button.dataset.toggleRequirement;
@@ -2089,7 +2068,7 @@ window.IssueManagement = (() => {
       [...find("#issueProjectChoices").querySelectorAll("button")].find(option => option.dataset.requirementProject === project)?.focus();
       find("#issueContent").hidden = true;
       page = 1;
-      return load(true);
+      return load();
     }
     if (button.hasAttribute("data-requirement-project-tab")) {
       if (submittingRequirements.size || creatingDiscussion) return;
@@ -2099,7 +2078,7 @@ window.IssueManagement = (() => {
       renderProjectTabs();
       page = 1;
       find("#issueContent").hidden = true;
-      return load(true);
+      return load();
     }
     if (button.hasAttribute("data-release-projects")) {
       const projects = JSON.parse(button.dataset.releaseProjects);

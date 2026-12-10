@@ -11,6 +11,13 @@
       <span>时自动分类</span>
       <div class="form-check form-switch settings-auto-group-switch"><input id="pinnedGroupEnabled" class="form-check-input" type="checkbox" role="switch" checked aria-label="启用钉住自动分类"></div>
     </div>
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+      <label for="issueAutoSyncInterval">需求与 Bug 自动同步间隔</label>
+      <select class="form-select form-select-sm w-auto" id="issueAutoSyncInterval" aria-describedby="issueAutoSyncIntervalStatus" disabled>
+        <option value=""></option>
+      </select>
+      <span class="small muted" id="issueAutoSyncIntervalStatus" role="status"></span>
+    </div>
     <button class="btn btn-outline-primary settings-entry" id="openRequirementPriorities" type="button">
       <i class="bi bi-list-ol" aria-hidden="true"></i><span>需求优先级</span><i class="bi bi-chevron-right" aria-hidden="true"></i>
     </button>
