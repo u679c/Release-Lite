@@ -642,24 +642,29 @@ function projectDiagnosticBadge(item) {
   const warning = item.level === "warning";
   return `<span class="badge rounded-pill ${warning ? "text-bg-warning" : "text-bg-danger"}">${warning ? "警告" : "错误"}</span>`;
 }
-function projectDiagnosticCountBadge(count) {
+function runningProjectErrorCount(project) {
+  return project?.process?.running ? project.diagnostic_error_count || 0 : 0;
+}
+function projectDiagnosticCountBadge(project) {
+  const count = runningProjectErrorCount(project);
   return count
     ? `<span class="diagnostic-count-badge" aria-hidden="true">${esc(count)}</span><span class="visually-hidden">，${esc(count)} 条错误</span>`
     : "";
 }
 function renderProjectDiagnosticCounts() {
-  const total = projectList.reduce((count, project) => count + (project.diagnostic_error_count || 0), 0);
+  const total = projectList.reduce((count, project) => count + runningProjectErrorCount(project), 0);
   ReleaseLite.setCountBadge($("#projectMenuDiagnosticCount"), total, "项目管理", "错误");
   const detailBadge = $("#projectDetailDiagnosticCount");
   if (detailBadge) {
     const project = projectList.find((item) => item.id === Number(detailBadge.dataset.projectId));
-    ReleaseLite.setCountBadge(detailBadge, project?.diagnostic_error_count || 0, "告警管理", "错误");
+    ReleaseLite.setCountBadge(detailBadge, runningProjectErrorCount(project), "告警管理", "错误");
   }
 }
 function updateProjectDiagnosticErrorCount(projectId, items) {
   const project = projectList.find((item) => item.id === projectId);
+  if (!project?.process?.running) return;
   const count = items.filter((item) => item.level === "error").length;
-  if (!project || project.diagnostic_error_count === count) return;
+  if (project.diagnostic_error_count === count) return;
   project.diagnostic_error_count = count;
   renderProjectDiagnosticCounts();
   renderProjects();
@@ -1056,7 +1061,7 @@ function card(p) {
     `<tr class="project-row" onclick="openProjectRow(event,${p.id})">` +
     `<td class="project-select-cell"><input class="form-check-input project-select" type="checkbox" data-project-id="${p.id}" aria-label="选择项目 ${esc(p.name)}" ${selectedProjectIds.has(p.id) ? "checked" : ""} ${projectBatchRunning ? "disabled" : ""} onchange="toggleProjectSelection(${p.id},this.checked)"></td>` +
     `<td>` +
-    `<div class="project-name">${esc(p.name)}${projectDiagnosticCountBadge(p.diagnostic_error_count)}</div>` +
+    `<div class="project-name">${esc(p.name)}${projectDiagnosticCountBadge(p)}</div>` +
     `<div class="project-path">${esc(p.root_path)}</div></td>` +
     `<td>${p.is_git ? esc(p.branch) : ""}</td>` +
     `<td>${status(p)}</td>` +

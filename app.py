@@ -696,7 +696,7 @@ def overview():
                 "alert_version": alert_version if p["process"]["running"] else 0,
             }
         p["diagnostic_count"] = diagnostics["item_count"]
-        p["diagnostic_error_count"] = diagnostics["error_count"]
+        p["diagnostic_error_count"] = diagnostics["error_count"] if p["process"]["running"] else 0
         p["diagnostic_alert_version"] = diagnostics["alert_version"]
     memory, disk = system_memory_details(), system_disk_usage()
     issue_service = app.extensions["issue_management"]
