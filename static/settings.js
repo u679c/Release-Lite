@@ -64,6 +64,62 @@ window.ReleaseLiteSettings = (() => {
   bindSyncSetting(autoSyncInterval, "interval_minutes", autoSyncStatus);
   bindSyncSetting(syncRange, "range_months", syncRangeStatus);
 
+  const logForm = document.querySelector("#operationLogSettings");
+  const logLimit = document.querySelector("#operationLogLimit");
+  const logSave = logForm.querySelector("[type=submit]");
+  const logStatus = document.querySelector("#operationLogLimitStatus");
+  const logUsage = document.querySelector("#operationLogLimitHint");
+  const logSettingsUrl = "/api/operation-log-settings";
+  let logSettingsBusy = false;
+
+  function showOperationLogUsage(settings) {
+    const megabytes = settings.used_bytes / (1024 * 1024);
+    const formatted = megabytes > 0 && megabytes < 0.01
+      ? "< 0.01" : Number(megabytes.toFixed(2));
+    logUsage.textContent = `当前占用 ${formatted} M`;
+  }
+
+  async function loadOperationLogLimit() {
+    if (logSettingsBusy) return;
+    logSettingsBusy = true;
+    logLimit.disabled = logSave.disabled = true;
+    setAutoSyncStatus(logStatus, "读取中…");
+    try {
+      const settings = await ReleaseLite.request(logSettingsUrl);
+      logLimit.value = settings.limit_mb;
+      showOperationLogUsage(settings);
+      logLimit.disabled = logSave.disabled = false;
+      setAutoSyncStatus(logStatus);
+    } catch (error) {
+      setAutoSyncStatus(logStatus, `读取失败：${error.message}`, true);
+    } finally {
+      logSettingsBusy = false;
+    }
+  }
+
+  logForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (logSave.disabled || !logForm.reportValidity()) return;
+    const limit = Number(logLimit.value);
+    logSettingsBusy = true;
+    logLimit.disabled = logSave.disabled = true;
+    setAutoSyncStatus(logStatus, "保存中…");
+    try {
+      const settings = await ReleaseLite.request(logSettingsUrl, {
+        method: "PUT",
+        body: JSON.stringify({ limit_mb: limit }),
+      });
+      logLimit.value = settings.limit_mb;
+      showOperationLogUsage(settings);
+      setAutoSyncStatus(logStatus, "已保存");
+    } catch (error) {
+      setAutoSyncStatus(logStatus, `保存失败：${error.message}`, true);
+    } finally {
+      logSettingsBusy = false;
+      logLimit.disabled = logSave.disabled = false;
+    }
+  });
+
   // Requirement priority changes are committed on Save.
   const dialog = document.querySelector("#requirementPrioritiesDialog");
   const list = dialog.querySelector("#requirementPriorityList");
@@ -280,5 +336,5 @@ window.ReleaseLiteSettings = (() => {
       setBusy(false);
     }
   });
-  return { loadAutoSyncInterval };
+  return { load: () => Promise.all([loadAutoSyncInterval(), loadOperationLogLimit()]) };
 })();

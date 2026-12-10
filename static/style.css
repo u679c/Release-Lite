@@ -2019,6 +2019,14 @@ a {
   padding: 14px 20px 0;
   border-bottom: 1px solid var(--line);
 }
+.system-records-refresh {
+  margin-inline-start: auto;
+  align-self: flex-start;
+  margin-bottom: 6px;
+}
+#operations-page:has([data-record-section="operations"][aria-pressed="true"]) .system-records-table-wrap {
+  margin: 8px 10px 0;
+}
 .system-records-table-wrap {
   margin: 14px 20px 0;
   border-radius: 8px 8px 0 0;
@@ -2041,23 +2049,6 @@ a {
 }
 .system-records-table tbody tr:hover > td {
   background: var(--blue-soft);
-}
-.record-action-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  margin-right: 8px;
-  border-radius: 7px;
-  background: var(--canvas);
-}
-.record-action-icon.start-button {
-  color: var(--green);
-  background: #ecfdf3;
-}
-.record-action-icon.stop-button {
-  color: var(--red);
-  background: #fef3f2;
 }
 .system-records-pagination,
 .system-records-pagination > div,

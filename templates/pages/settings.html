@@ -25,6 +25,14 @@
       <span>个月</span>
       <span class="small muted" id="issueSyncRangeStatus" role="status"></span>
     </div>
+    <form id="operationLogSettings" class="d-flex flex-wrap align-items-center column-gap-2 row-gap-1 mb-3">
+      <label for="operationLogLimit">操作记录文件大小上限</label>
+      <input class="form-control form-control-sm w-auto" id="operationLogLimit" type="number" value="5" min="1" step="1" required aria-describedby="operationLogLimitHint operationLogLimitStatus" disabled />
+      <span>MB</span>
+      <button class="btn btn-outline-secondary btn-sm" type="submit" disabled>保存</button>
+      <span id="operationLogLimitStatus" class="small muted" role="status"></span>
+      <span id="operationLogLimitHint" class="small muted w-100">当前占用 — M</span>
+    </form>
     <button class="btn btn-outline-primary settings-entry" id="openRequirementPriorities" type="button">
       <i class="bi bi-list-ol" aria-hidden="true"></i><span>需求优先级</span><i class="bi bi-chevron-right" aria-hidden="true"></i>
     </button>

@@ -194,6 +194,18 @@ class IssueSyncTests(unittest.TestCase):
         self.assertFalse(incomplete["sync"]["ready"])
         self.assertNotIn("items", incomplete)
 
+    def test_manual_sync_records_user_operation_but_auto_sync_does_not(self):
+        app = Flask(__name__)
+        app.extensions["issue_management"] = self.service
+        audit = Mock()
+        app.extensions["audit_user_operation"] = audit
+        app.register_blueprint(blueprint)
+        self.service.start_sync(automatic=True)
+        audit.assert_not_called()
+        response = app.test_client().post("/api/issues/sync")
+        self.assertEqual(response.status_code, 200)
+        audit.assert_called_once_with(None, "手动同步需求与 Bug", "")
+
     def test_bug_completion_only_notifies_new_matching_bugs(self):
         service = self.service
         initial_range = parse_date_range({})

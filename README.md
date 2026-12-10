@@ -66,9 +66,10 @@
 | Bug 管理 | Bug 详情 | 查看关联记录、预览图片及视频、打开飞书原记录，创建或打开讨论群 |
 | 运维工具 | 更多 → Tmux 管理 | 查看后台会话、关联项目、窗口数及连接状态，打开终端或关闭会话 |
 | 运维工具 | 更多 → 日志管理 | 按项目和日志类型筛选、按文件大小排序、分页及批量删除日志 |
-| 运维工具 | 更多 → 系统记录 | 分页查看项目操作历史和需求与 Bug 任务队列记录，默认每页 10 条 |
+| 运维工具 | 更多 → 系统记录 | 分页查看用户操作和需求与 Bug 任务队列记录，默认每页 10 条 |
 | 设置 | 钉住自动分类 | 开启或关闭自动分类，设置触发分类的数量门槛 |
 | 设置 | 自动同步间隔与数据同步范围 | 默认每 5 分钟检查最近两个月的需求与 Bug。间隔可选 1、3、5、10、15、30 分钟或 1 小时 |
+| 设置 | 操作记录文件大小上限 | 默认 5 MB，显示当前文件占用，超出上限时清理最早的记录 |
 | 设置 | 需求优先级 | 新增、改名、调整颜色和排序，删除未使用的优先级 |
 | 全局导航 | 侧栏 | 菜单展开与折叠、项目错误数与 Bug 筛选结果数、服务器 IP 复制 |
 | 全局导航 | 顶部标签栏 | 切换或关闭已打开的页面 |
@@ -288,7 +289,8 @@ lark-cli auth status --json --verify
 │       ├── filter-controls.js     # 可搜索下拉控件
 │       └── condition-builder.js   # 组合条件编辑器
 └── data/                          # 自动生成，不纳入版本控制
-    ├── release_lite.db            # 项目配置、进程状态、更新历史和操作记录
+    ├── release_lite.db            # 项目配置、进程状态、更新历史和任务队列
+    ├── operation-logs.jsonl       # 有大小上限的操作记录
     ├── logs/                      # 项目日志及依赖更新的临时结果文件
     └── issues/
         ├── snapshot.json          # 飞书数据快照
@@ -320,6 +322,7 @@ lark-cli auth status --json --verify
 | `GET` | `/api/storage/logs` | 日志文件筛选、排序和分页 |
 | `POST` | `/api/storage/logs/delete` | 删除 body 中 `names` 指定的受管日志 |
 | `GET` | `/api/operations` | 最近 100 条操作记录 |
+| `GET / PUT` | `/api/operation-log-settings` | 读取或保存操作记录文件大小上限 |
 | `GET` | `/api/system-records` | 按 `section=operations\|tasks` 和 `page`、`page_size` 分页读取系统记录，操作记录可按时间排序 |
 | `GET / DELETE` | `/api/tmux/sessions`、`/api/tmux/sessions/<name>` | 列出或关闭受管 tmux 会话 |
 | `POST` | `/webhook/<id>/<secret>` | Git 自动更新入口 |

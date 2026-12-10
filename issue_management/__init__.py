@@ -131,15 +131,42 @@ def issue_data():
     )
 
 
+def audit_request(label, details=""):
+    audit = current_app.extensions.get("audit_user_operation")
+    if audit is not None:
+        audit(None, label, details)
+
+
 @blueprint.post("/api/issues/sync")
 def issue_sync():
     service = current_app.extensions["issue_management"]
-    return uncached_json(sync_id=service.start_sync(), syncing=True)
+    sync_id = service.start_sync()
+    audit_request("手动同步需求与 Bug")
+    return uncached_json(sync_id=sync_id, syncing=True)
 
 
-def submit_issue_task(name, action):
+def submit_issue_task(name, action, label, details=""):
     service = current_app.extensions["issue_management"]
     task_id, future = service.submit_business(name, action)
+    audit = current_app.extensions.get("audit_user_operation")
+    if audit is not None:
+        operator = request.headers.get("X-Operator") or "web"
+
+        def log_result(completed):
+            fields = [details] if details else []
+            try:
+                result = completed.result()
+            except Exception as exc:
+                outcome = "结果待确认" if getattr(exc, "uncertain", False) else "失败"
+            else:
+                outcome = "完成"
+                if result.get("updated_count") is not None:
+                    fields.append(f"{result['updated_count']} 条")
+                elif "created" in result and not result["created"]:
+                    fields.append("使用已有群聊")
+            audit(None, f"{label}{outcome}", " · ".join(fields), operator)
+
+        future.add_done_callback(log_result)
     try:
         return uncached_json(future.result(timeout=0.5))
     except TimeoutError:
@@ -166,17 +193,18 @@ def requirement_priority_configuration():
         result = service.configure_requirement_priorities(
             payload.get("levels"), payload.get("revision")
         )
+    audit_request("更新需求优先级配置")
     return uncached_json(result)
 
 
 @blueprint.put("/api/issues/requirements/<record_id>/priority")
 def update_requirement_priority(record_id):
     payload = json_payload("需求优先级参数格式不正确")
-    return jsonify(
-        current_app.extensions["issue_management"].set_requirement_priority(
-            record_id, payload.get("priority")
-        )
+    result = current_app.extensions["issue_management"].set_requirement_priority(
+        record_id, payload.get("priority")
     )
+    audit_request("修改需求优先级", record_id)
+    return jsonify(result)
 
 
 @blueprint.post("/api/issues/requirements/submit-testing")
@@ -185,7 +213,7 @@ def submit_requirements():
     action = current_app.extensions["issue_management"].prepare_requirement_update(
         payload.get("records"), None, submitting_testing=True,
     )
-    return submit_issue_task("submit-requirements", action)
+    return submit_issue_task("submit-requirements", action, "需求提测", "测试中")
 
 
 @blueprint.post("/api/issues/requirements/status")
@@ -194,7 +222,7 @@ def update_requirement_statuses():
     action = current_app.extensions["issue_management"].prepare_requirement_update(
         payload.get("records"), payload.get("status"),
     )
-    return submit_issue_task("requirement-status", action)
+    return submit_issue_task("requirement-status", action, "更新需求状态", payload["status"])
 
 
 @blueprint.post("/api/issues/bugs/<record_id>/status")
@@ -204,7 +232,7 @@ def update_bug_status(record_id):
         [{"id": record_id, "expected_status": payload.get("expected_status")}],
         payload.get("status"), single_id=record_id,
     )
-    return submit_issue_task("bug-status", action)
+    return submit_issue_task("bug-status", action, "更新 Bug 状态", f"{record_id} · {payload['status']}")
 
 
 @blueprint.post("/api/issues/bugs/status")
@@ -213,14 +241,14 @@ def update_bug_statuses():
     action = current_app.extensions["issue_management"].prepare_bug_status_update(
         payload.get("records"), payload.get("status"),
     )
-    return submit_issue_task("bug-status", action)
+    return submit_issue_task("bug-status", action, "更新 Bug 状态", payload["status"])
 
 
 @blueprint.post("/api/issues/bugs/<record_id>/discussion")
 def create_bug_discussion(record_id):
     validate_record_id(record_id, "Bug ")
     action = current_app.extensions["issue_management"].create_bug_discussion
-    return submit_issue_task("bug-discussion", lambda: action(record_id))
+    return submit_issue_task("bug-discussion", lambda: action(record_id), "创建 Bug 讨论群", record_id)
 
 
 @blueprint.get("/api/issues/bugs/scheduled-fixes")
@@ -233,11 +261,13 @@ def schedule_bug_fix(record_id):
     scheduler = current_app.extensions["issue_management"].scheduled_fixes
     if request.method == "DELETE":
         result = scheduler.cancel(record_id)
+        audit_request("取消定时修复 Bug", record_id)
     else:
         payload = json_payload("定时修复参数格式不正确")
         result = scheduler.schedule(
             record_id, payload.get("minutes"), payload.get("expected_status")
         )
+        audit_request("设置定时修复 Bug", f"{record_id} · {payload['minutes']} 分钟")
     return uncached_json(result)
 
 
@@ -245,7 +275,7 @@ def schedule_bug_fix(record_id):
 def create_requirement_discussion(record_id):
     validate_record_id(record_id, "父需求")
     action = current_app.extensions["issue_management"].create_requirement_discussion
-    return submit_issue_task("requirement-discussion", lambda: action(record_id))
+    return submit_issue_task("requirement-discussion", lambda: action(record_id), "创建需求讨论群", record_id)
 
 
 @blueprint.post("/api/issues/<kind>/<record_id>/discussion/access")
@@ -282,7 +312,13 @@ def issue_auto_sync_settings():
     payload = json_payload("自动同步设置格式不正确") if request.method == "PUT" else None
     try:
         settings = current_app.extensions["issue_preferences"].auto_sync_configuration(payload)
-        if settings.pop("range_changed"):
+        range_changed = settings.pop("range_changed")
+        if payload is not None:
+            if "range_months" in payload:
+                audit_request("设置数据同步范围", f"最近 {settings['range_months']} 个月")
+            if "interval_minutes" in payload:
+                audit_request("设置自动同步间隔", f"{settings['interval_minutes']} 分钟")
+        if range_changed:
             current_app.extensions["issue_management"].start_sync()
             notify_issue_sync_settings()
         return uncached_json(settings)
@@ -299,6 +335,7 @@ def issue_preferences(kind):
         patch = request.method == "PATCH"
         result = current_app.extensions["issue_preferences"].access(kind, payload, patch=patch)
         if patch:
+            audit_request("开启自动同步" if result["auto_sync"] else "关闭自动同步")
             notify_issue_sync_settings()
         return uncached_json(result)
     except OSError:

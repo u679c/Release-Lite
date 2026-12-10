@@ -27,6 +27,7 @@ from flask import Flask, abort, jsonify, render_template, request
 from flask_socketio import SocketIO
 
 from issue_management import init_app as init_issue_management
+from operation_log import OperationLog
 from project_log_writer import RuntimeDiagnosticSnapshot
 from system_metrics import server_ip, system_disk_usage, system_memory_details
 
@@ -37,6 +38,7 @@ LOG_DIR = DATA_DIR / "logs"
 DB_PATH = DATA_DIR / "release_lite.db"
 DATA_DIR.mkdir(exist_ok=True)
 LOG_DIR.mkdir(exist_ok=True)
+operation_log = OperationLog(DATA_DIR)
 DEFAULT_BROWSE_ROOTS = ("/srv", "/opt", "/var/www", str(Path.home()))
 
 app = Flask(__name__)
@@ -122,10 +124,12 @@ def write(sql, args=()):
 
 
 def audit(project_id, action, details="", operator=None):
-    write(
-        "INSERT INTO operation_logs(project_id,action,operator,details,created_at) VALUES(?,?,?,?,?)",
-        (project_id, action, operator or request.headers.get("X-Operator", "web"), details, now()),
-    )
+    try:
+        operation_log.append(
+            project_id, action, details, operator or request.headers.get("X-Operator", "web"), now(),
+        )
+    except (OSError, ValueError):
+        app.logger.warning("Unable to write user operation %s", action, exc_info=True)
 
 
 def project_or_404(project_id):
@@ -443,7 +447,7 @@ def subproject_options(project):
     return options
 
 
-def start_project(project, operator="web", subproject=None):
+def start_project(project, subproject=None, *, record_operation=True):
     if dependency_update_running(project["id"]):
         raise RuntimeError("依赖更新中，暂时不能启动或重启项目")
     root = safe_project_path(project)
@@ -474,11 +478,12 @@ def start_project(project, operator="web", subproject=None):
         "INSERT INTO process_state(project_id,pid,started_at,command,expected_running,subproject,updated_at) VALUES(?,?,?,?,1,?,?) ON CONFLICT(project_id) DO UPDATE SET pid=excluded.pid,started_at=excluded.started_at,command=excluded.command,expected_running=1,subproject=excluded.subproject,updated_at=excluded.updated_at",
         (project["id"], pid, now(), command, selected_subproject, now()),
     )
-    audit(project["id"], "启动", f"PID {pid}", operator)
+    if record_operation:
+        audit(project["id"], "启动", f"PID {pid}")
     return pid
 
 
-def stop_project(project, operator="web"):
+def stop_project(project, *, record_operation=True):
     close_project_terminal(project["id"])
     state = one("SELECT * FROM process_state WHERE project_id=?", (project["id"],))
     if not state or not alive(state["pid"]):
@@ -486,6 +491,8 @@ def stop_project(project, operator="web"):
             "UPDATE process_state SET expected_running=0,updated_at=? WHERE project_id=?",
             (now(), project["id"]),
         )
+        if record_operation:
+            audit(project["id"], "停止", "项目已停止")
         return
     if project["stop_command"]:
         env = os.environ.copy()
@@ -511,17 +518,19 @@ def stop_project(project, operator="web"):
         "UPDATE process_state SET expected_running=0,updated_at=? WHERE project_id=?",
         (now(), project["id"]),
     )
-    audit(project["id"], "停止", f"PID {state['pid']}", operator)
+    if record_operation:
+        audit(project["id"], "停止", f"PID {state['pid']}")
 
 
-def deploy_worker(project_id, deployment_id, revision=None):
+def deploy_worker(project_id, deployment_id, revision, action, user_operator):
     project = project_or_404(project_id)
     logfile = log_file(project_id, deployment_id)
-    root = safe_project_path(project)
-    env = os.environ.copy()
-    env.update(env_dict(project["env_vars"]))
-    env = apply_runtime_env(project, root, env)
+    label = "回滚" if action == "rollback" else "代码更新"
     try:
+        root = safe_project_path(project)
+        env = os.environ.copy()
+        env.update(env_dict(project["env_vars"]))
+        env = apply_runtime_env(project, root, env)
         if not project["is_git"]:
             raise RuntimeError("非 Git 项目不支持更新代码")
         append_log(logfile, f"代码更新开始：{log_now()}\n")
@@ -538,15 +547,16 @@ def deploy_worker(project_id, deployment_id, revision=None):
         env = prepare_python_environment(project, root, env, logfile)
         if project["pre_deploy_hook"]:
             run_command(project["pre_deploy_hook"], root, env, logfile, "更新代码前钩子")
-        stop_project(project, "deploy")
+        stop_project(project, record_operation=False)
         if project["post_deploy_hook"]:
             run_command(project["post_deploy_hook"], root, env, logfile, "更新代码后钩子")
-        start_project(project, "deploy")
+        start_project(project, record_operation=False)
         write(
             "UPDATE deployments SET status='success',revision=?,finished_at=?,message=? WHERE id=?",
             (commit, now(), "代码更新完成", deployment_id),
         )
-        audit(project_id, "代码更新成功", commit, "deploy")
+        if user_operator is not None:
+            audit(project_id, f"{label}成功", commit, user_operator)
         append_log(logfile, f"代码更新成功：{commit}\n")
     except Exception as exc:
         msg = str(exc)
@@ -555,13 +565,15 @@ def deploy_worker(project_id, deployment_id, revision=None):
             "UPDATE deployments SET status='failed',finished_at=?,message=? WHERE id=?",
             (now(), msg, deployment_id),
         )
-        audit(project_id, "代码更新失败", msg, "deploy")
+        if user_operator is not None:
+            audit(project_id, f"{label}失败", msg, user_operator)
     finally:
         with deploy_locks_guard:
             deploy_locks.pop(project_id, None)
 
 
-def queue_deploy(project, operator="web", revision=None, action="deploy"):
+def queue_deploy(project, operator=None, revision=None, action="deploy", *, user_initiated=True):
+    operator = operator or request.headers.get("X-Operator") or "web"
     if not project["is_git"]:
         raise RuntimeError("非 Git 项目不支持更新代码")
     with deploy_locks_guard:
@@ -582,13 +594,16 @@ def queue_deploy(project, operator="web", revision=None, action="deploy"):
         )
         path = str(log_file(project["id"], did))
         write("UPDATE deployments SET log_path=? WHERE id=?", (path, did))
-        t = threading.Thread(target=deploy_worker, args=(project["id"], did, revision), daemon=True)
+        t = threading.Thread(
+            target=deploy_worker, args=(project["id"], did, revision, action, operator if user_initiated else None),
+            daemon=True,
+        )
         deploy_locks[project["id"]] = t
         t.start()
         return did
 
 
-def update_node_dependencies_worker(project_id):
+def update_node_dependencies_worker(project_id, operator):
     project = project_or_404(project_id)
     logfile = project_log_path(project_id, "dependencies")
     try:
@@ -605,11 +620,11 @@ def update_node_dependencies_worker(project_id):
             logfile, f"\n--- update dependencies {log_now()} ---\n$ 更新 Node.js 依赖: {command}\n"
         )
         run_dependency_terminal(project, root, env, logfile, command)
-        audit(project_id, "更新依赖成功", command, "dependencies")
+        audit(project_id, "更新依赖成功", operator=operator)
     except Exception as exc:
         message = str(exc)
         append_log(logfile, f"\n更新 Node.js 依赖失败：{message}\n")
-        audit(project_id, "更新依赖失败", message, "dependencies")
+        audit(project_id, "更新依赖失败", message, operator)
     finally:
         with deploy_locks_guard:
             dependency_locks.pop(project_id, None)
@@ -626,7 +641,8 @@ def queue_node_dependencies(project):
         if project["id"] in deploy_locks or project["id"] in dependency_locks:
             raise RuntimeError("该项目已有更新任务在执行")
         task = threading.Thread(
-            target=update_node_dependencies_worker, args=(project["id"],), daemon=True
+            target=update_node_dependencies_worker,
+            args=(project["id"], request.headers.get("X-Operator") or "web"), daemon=True
         )
         dependency_locks[project["id"]] = task
         task.start()
@@ -786,6 +802,7 @@ def requirement_project_bindings():
             (requirement_project, project_id, subproject),
         )
         c.commit()
+    audit(project_id, "更新需求项目绑定", requirement_project)
     return jsonify(requirement_project=requirement_project, project_id=project_id, subproject=subproject)
 
 
@@ -865,7 +882,7 @@ def save_project():
 @app.delete("/api/projects/<int:project_id>")
 def delete_project(project_id):
     p = project_or_404(project_id)
-    stop_project(p)
+    stop_project(p, record_operation=False)
     with closing(db()) as c:
         c.execute("DELETE FROM requirement_project_bindings WHERE project_id=?", (project_id,))
         c.execute("DELETE FROM project_diagnostics WHERE project_id=?", (project_id,))
@@ -887,8 +904,8 @@ def action(project_id, action):
         elif action == "stop":
             stop_project(p)
         elif action == "restart":
-            stop_project(p)
-            start_project(p, subproject=subproject)
+            stop_project(p, record_operation=False)
+            start_project(p, subproject=subproject, record_operation=False)
             audit(project_id, "重启", p["name"])
         elif action == "deploy":
             return jsonify(deployment_id=queue_deploy(p))
@@ -899,6 +916,12 @@ def action(project_id, action):
             abort(404)
         return jsonify(ok=True)
     except Exception as e:
+        label = {
+            "start": "启动", "stop": "停止", "restart": "重启",
+            "deploy": "代码更新", "update-dependencies": "更新依赖",
+        }.get(action)
+        if label:
+            audit(project_id, f"{label}失败", str(e))
         return jsonify(error=str(e)), 400
 
 
@@ -1086,17 +1109,49 @@ def rollback(project_id, deployment_id):
         (deployment_id, project_id),
     )
     if not d:
+        audit(project_id, "回滚失败", "未找到可回退的成功版本")
         return jsonify(error="未找到可回退的成功版本"), 404
-    return jsonify(deployment_id=queue_deploy(p, revision=d["revision"], action="rollback"))
+    try:
+        return jsonify(deployment_id=queue_deploy(p, revision=d["revision"], action="rollback"))
+    except RuntimeError as exc:
+        audit(project_id, "回滚失败", str(exc))
+        return jsonify(error=str(exc)), 400
+
+
+def operation_log_page(page, page_size, **options):
+    result = operation_log.page(page, page_size, **options)
+    project_ids = {item["project_id"] for item in result["items"] if item["project_id"] is not None}
+    names = {}
+    if project_ids:
+        placeholders = ",".join("?" for _ in project_ids)
+        names = {project["id"]: project["name"] for project in rows(
+            f"SELECT id, name FROM projects WHERE id IN ({placeholders})", tuple(project_ids),
+        )}
+    for item in result["items"]:
+        item["project_name"] = names.get(item["project_id"])
+    return result
 
 
 @app.get("/api/operations")
 def operations():
-    return jsonify(
-        rows(
-            "SELECT o.*,p.name project_name FROM operation_logs o LEFT JOIN projects p ON p.id=o.project_id ORDER BY o.id DESC LIMIT 100"
-        )
-    )
+    return jsonify(operation_log_page(1, 100, by_time=False)["items"])
+
+
+@app.route("/api/operation-log-settings", methods=["GET", "PUT"])
+def operation_log_settings():
+    try:
+        if request.method == "PUT":
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict) or type(payload.get("limit_mb")) is not int:
+                raise ValueError("请输入至少 1 MB 的整数")
+            limit_mb = operation_log.configure(payload["limit_mb"])
+            audit(None, "设置操作记录上限", f"{limit_mb} M")
+        settings = operation_log.usage()
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except OSError:
+        return jsonify(error="操作记录设置读取或保存失败"), 503
+    return jsonify(settings), 200, {"Cache-Control": "no-store"}
 
 
 @app.get("/api/system-records")
@@ -1116,20 +1171,8 @@ def system_records():
         if section == "tasks":
             result = app.extensions["issue_task_history"].page(page, page_size)
         else:
-            with closing(db()) as c:
-                c.execute("BEGIN")
-                total = c.execute("SELECT COUNT(*) FROM operation_logs").fetchone()[0]
-                pages = max(1, (total + page_size - 1) // page_size)
-                page = min(page, pages)
-                direction = "ASC" if sort == "asc" else "DESC"
-                items = c.execute(
-                    f"""SELECT o.*, p.name AS project_name FROM operation_logs o
-                        LEFT JOIN projects p ON p.id=o.project_id
-                        ORDER BY julianday(o.created_at) {direction}, o.id {direction} LIMIT ? OFFSET ?""",
-                    (page_size, (page - 1) * page_size),
-                ).fetchall()
-                result = {"items": [dict(item) for item in items], "page": page, "pages": pages, "total": total}
-    except sqlite3.Error:
+            result = operation_log_page(page, page_size, sort=sort)
+    except (OSError, ValueError, sqlite3.Error):
         return jsonify(error="系统记录读取失败，请稍后重试"), 503
     return jsonify(result), 200, {"Cache-Control": "no-store"}
 
@@ -1156,7 +1199,7 @@ def webhook(project_id, secret):
     if ref and ref not in (p["branch"], "refs/heads/" + p["branch"]):
         return jsonify(message="分支不匹配，已忽略"), 202
     try:
-        return jsonify(deployment_id=queue_deploy(p, "webhook")), 202
+        return jsonify(deployment_id=queue_deploy(p, "webhook", user_initiated=False)), 202
     except RuntimeError as e:
         return jsonify(message=str(e)), 202
 
@@ -1170,10 +1213,9 @@ def monitor():
             state = one("SELECT * FROM process_state WHERE project_id=?", (p["id"],))
             if state and state["expected_running"] and not alive(state["pid"]):
                 try:
-                    start_project(p, "monitor")
-                    audit(p["id"], "异常自动重启", f"原 PID {state['pid']}", "monitor")
-                except Exception as e:
-                    audit(p["id"], "自动重启失败", str(e), "monitor")
+                    start_project(p, record_operation=False)
+                except Exception:
+                    app.logger.exception("Unable to automatically restart project %s", p["id"])
 
 
 def terminal_session_name(project_id):
@@ -1371,7 +1413,7 @@ def tmux_session_delete(session_name):
     if not session:
         abort(404)
     if session["kind"] == "project":
-        stop_project(project_or_404(session["project_id"]), "tmux")
+        stop_project(project_or_404(session["project_id"]), record_operation=False)
     else:
         subprocess.run(
             ["tmux", "kill-session", "-t", session_name],
@@ -1380,7 +1422,7 @@ def tmux_session_delete(session_name):
             stderr=subprocess.PIPE,
             text=True,
         )
-        audit(None, "关闭 Tmux 会话", session_name)
+    audit(session.get("project_id"), "关闭 Tmux 会话", session_name)
     return jsonify(ok=True)
 
 
@@ -1570,6 +1612,9 @@ def init():
 
 
 init()
+with closing(db()) as connection:
+    operation_log.migrate(connection)
+app.extensions["audit_user_operation"] = audit
 init_issue_management(app, DATA_DIR, socketio, DB_PATH)
 if __name__ == "__main__":
     threading.Thread(target=monitor, daemon=True).start()

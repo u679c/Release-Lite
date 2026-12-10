@@ -3,9 +3,7 @@
     <div class="system-records-tabs" role="group" aria-label="记录分类">
       <button class="detail-tab active" type="button" data-record-section="operations" aria-pressed="true" onclick="selectSystemRecordSection('operations')">操作记录</button>
       <button class="detail-tab" type="button" data-record-section="tasks" aria-pressed="false" onclick="selectSystemRecordSection('tasks')">任务队列</button>
-      <div class="section-heading page-heading">
-        <button class="btn btn-outline-secondary btn-sm" type="button" onclick="loadSystemRecords()">刷新</button>
-      </div>
+      <button class="btn btn-outline-secondary btn-sm system-records-refresh" type="button" onclick="loadSystemRecords()">刷新</button>
     </div>
     <div class="table-responsive system-records-table-wrap">
       <table class="table align-middle project-table system-records-table mb-0" aria-label="系统记录">

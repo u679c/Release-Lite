@@ -88,7 +88,7 @@ function activatePage(page) {
   if (page === "storage") setTimeout(loadStorageLogs, 0);
   if (page === "operations") loadSystemRecords();
   if (page === "overview") HomeIssues.refresh();
-  if (page === "settings") window.ReleaseLiteSettings?.loadAutoSyncInterval();
+  if (page === "settings") window.ReleaseLiteSettings?.load();
 }
 function navigate(route) {
   clearTimeout(sidebarMenuClickTimer);
@@ -955,13 +955,6 @@ function operationRecordRow(item) {
     pid || "—", systemRecordTimestamp(item.created_at)];
 }
 
-function systemRecordIcon(action) {
-  if (action === "启动") return '<i class="bi bi-play-fill record-action-icon start-button" aria-hidden="true"></i>';
-  if (action === "停止") return '<i class="bi bi-stop-fill record-action-icon stop-button" aria-hidden="true"></i>';
-  const icon = /更新|重启/.test(action) ? "arrow-repeat" : "file-earmark-text";
-  return `<i class="bi bi-${icon} record-action-icon" aria-hidden="true"></i>`;
-}
-
 function renderSystemRecordPages(page, pages) {
   const button = (target, label, description, disabled = false) =>
     `<button class="btn btn-sm ${target === page && !disabled ? "btn-primary" : "btn-outline-secondary"}" type="button" aria-label="${description}" ${target === page && !disabled ? 'aria-current="page"' : ""} ${disabled ? "disabled" : ""} onclick="turnSystemRecordPage(${target})">${label}</button>`;
@@ -1038,10 +1031,9 @@ async function loadSystemRecords() {
     visibleSystemRecords = records.items;
     body.innerHTML = records.items.map((item, index) => {
       const cells = section === "tasks" ? issueTaskRow(item) : operationRecordRow(item);
-      return `<tr>${cells.map((value, column) => {
-        const icon = column === 0 && section === "operations" ? systemRecordIcon(item.action) : "";
-        return `<td class="${column === 0 ? "system-record-name" : ""}">${icon}${esc(value)}</td>`;
-      }).join("")}<td><button type="button" class="action-link text-nowrap" onclick="viewSystemRecord(${index})"><i class="bi bi-file-earmark-text" aria-hidden="true"></i> 查看</button></td></tr>`;
+      return `<tr>${cells.map((value, column) =>
+        `<td class="${column === 0 ? "system-record-name" : ""}">${esc(value)}</td>`
+      ).join("")}<td><button type="button" class="action-link text-nowrap" onclick="viewSystemRecord(${index})">查看</button></td></tr>`;
     }).join("") || `<tr><td colspan="${columns.length}" class="empty-row">${empty}</td></tr>`;
     status.textContent = `共 ${records.total} 条记录`;
     renderSystemRecordPages(records.page, records.pages);
